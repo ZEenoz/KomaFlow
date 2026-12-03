@@ -62,6 +62,7 @@ export function polygonCenter(poly: Point2D[]): Point2D {
  * @param height - Destination height in pixels.
  * @param fontFamily - CSS font-family stack.
  * @param isBold - Whether bold font style is applied.
+ * @param isItalic - Whether italic font style is applied.
  * @returns True if all lines fit within the inset rectangle.
  */
 export function defaultLayoutFits(

@@ -27,6 +27,7 @@ let registrationPromise: Promise<void> | null = null;
  *
  * @param family - CSS family name to register under.
  * @param data - Raw font bytes (woff2/ttf/otf).
+ * @param id - Optional library id used to skip re-registering the same face.
  * @returns Resolves when the face is loaded and added to document.fonts.
  */
 export async function registerFontFace(family: string, data: ArrayBuffer, id?: string): Promise<void> {

@@ -38,10 +38,14 @@ export interface TranslationJob {
   renderFontPresetId?: string;
   /** Whether the render font was bold. */
   renderFontBold?: boolean;
-  /** Detected or requested source language. */
+  /** Requested source language. */
   sourceLang?: string;
+  /** Dominant script/language detected from OCR text, such as `latin`, `ja`, `ko`, `zh`, or `th`. */
+  detectedSourceLang?: string;
   /** Requested target language. */
   targetLang?: string;
+  /** Terminal failure reason when `status === 'error'`. */
+  errorMessage?: string;
   /** Completion time in epoch milliseconds. */
   completedAt?: number;
   /** Wall-clock processing duration in milliseconds. */

@@ -196,6 +196,17 @@ describe('TranslationManager Waterfall Logic', () => {
     expect(mockChromeSendMessage).not.toHaveBeenCalled();
   });
 
+  it('routes the fallback popup-state request to the background', async () => {
+    respondWith('gg-translate');
+
+    await manager.processTranslation(['Hello']);
+
+    expect(mockChromeSendMessage).toHaveBeenCalledWith(
+      { type: 'GET_POPUP_STATE', target: 'background', source: 'offscreen', request: true },
+      expect.any(Function),
+    );
+  });
+
   it('falls back from WebLLM to Google Translate', async () => {
     respondWith('SmolLM2-135M-Instruct-q0f16-MLC', ['gg-translate']);
     mocks.failFirstTranslate = true;
@@ -209,6 +220,17 @@ describe('TranslationManager Waterfall Logic', () => {
     mocks.echoFirstEngine = true;
 
     await expect(manager.processTranslation(['こんにちは'], 'ja', 'en'))
+      .resolves.toEqual(['Mock translated from fallback']);
+    expect(mocks.instantiatedIds).toEqual(['SmolLM2-135M-Instruct-q0f16-MLC', 'gg-translate']);
+  });
+
+  it('falls back when a Latin source comes back as sentence-cased English for a Thai target', async () => {
+    respondWith('SmolLM2-135M-Instruct-q0f16-MLC', ['gg-translate']);
+    // Sentence casing makes this not a verbatim echo, and both source-script gates see a Latin
+    // source, so without the target-script check the waterfall accepted English as Thai.
+    mocks.customTranslateReturn = ['Hello there, how are you?'];
+
+    await expect(manager.processTranslation(['hello there, how are you'], 'en', 'th'))
       .resolves.toEqual(['Mock translated from fallback']);
     expect(mocks.instantiatedIds).toEqual(['SmolLM2-135M-Instruct-q0f16-MLC', 'gg-translate']);
   });

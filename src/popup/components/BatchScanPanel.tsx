@@ -8,7 +8,6 @@ import {
   BookOpen,
   Check,
   AlertCircle,
-  Sparkles,
   Layers,
   History,
   Archive,
@@ -36,6 +35,12 @@ export interface UnifiedGalleryItem {
   jobId?: number;
   /** Language a stored history page was baked for; absent on live page items and on legacy rows. */
   targetLang?: string;
+  /** Source language frozen with the job that produced this page. */
+  sourceLang?: string;
+  /** Script the pipeline detected on the page, such as `latin`, `ja`, or `th`. */
+  detectedSourceLang?: string;
+  /** Terminal failure reason when the job could not finish. */
+  errorMessage?: string;
 }
 
 interface BatchScanPanelProps {
@@ -47,6 +52,14 @@ interface QueueJobStatus {
   id?: number;
   srcUrl: string;
   status: 'queued' | 'downloading' | 'processing' | 'completed' | 'error';
+  /** Source language frozen onto the job when it was queued. */
+  sourceLang?: string;
+  /** Target language requested for the job. */
+  targetLang?: string;
+  /** Dominant source script detected from OCR, such as `latin`, `ja`, or `th`. */
+  detectedSourceLang?: string;
+  /** Terminal failure reason when the job could not finish. */
+  errorMessage?: string;
   /** Last transition time; only used when a response row carries no id. */
   timestamp?: number;
 }
@@ -61,6 +74,61 @@ interface QueueJobStatus {
  * @returns The row id, its last-transition timestamp, or -1 when it has neither.
  */
 const jobRecency = (job: QueueJobStatus): number => job.id ?? job.timestamp ?? -1;
+
+/** Display labels for the writing-system codes stored in `detectedSourceLang`. */
+const SCRIPT_LANGUAGE_LABELS: Record<string, string> = {
+  ja: 'Japanese',
+  ko: 'Korean',
+  zh: 'Chinese',
+  th: 'Thai',
+  cyrillic: 'Cyrillic',
+  arabic: 'Arabic',
+  latin: 'Latin',
+};
+
+/**
+ * Resolves a language or script code to the name shown in the gallery tooltip.
+ *
+ * @param code - Language id or detected script code.
+ * @returns Human-readable name, or the raw code when the registry has no entry.
+ */
+function describeLanguage(code: string): string {
+  return SCRIPT_LANGUAGE_LABELS[code] ?? getLanguageName(code);
+}
+
+/**
+ * Builds the compact language badge and its tooltip for one gallery card.
+ *
+ * The requested source wins the badge so an `en` job reads `EN→TH`; a detected script is used only
+ * when the request was `auto`, and always appears in the tooltip beside the target when recorded.
+ *
+ * @param sourceLang - Source language frozen with the job.
+ * @param targetLang - Target language requested for the job.
+ * @param detectedSourceLang - Script the pipeline found in the page's OCR text.
+ * @returns Badge text and descriptive tooltip, or null when the job recorded no language.
+ */
+function formatJobLanguage(
+  sourceLang?: string,
+  targetLang?: string,
+  detectedSourceLang?: string,
+): { tag: string; title: string } | null {
+  const sourceCode = sourceLang && sourceLang !== 'auto' ? sourceLang : detectedSourceLang ?? sourceLang;
+  if (!sourceCode && !targetLang) return null;
+
+  const tag = [sourceCode, targetLang]
+    .filter((code): code is string => Boolean(code))
+    .map((code) => code.toUpperCase())
+    .join('→');
+  const sourceLabel = detectedSourceLang
+    ? `Detected: ${describeLanguage(detectedSourceLang)}`
+    : sourceLang
+      ? `Source: ${describeLanguage(sourceLang)}`
+      : null;
+  const targetLabel = targetLang ? `Target: ${describeLanguage(targetLang)}` : null;
+  const title = [sourceLabel, targetLabel].filter(Boolean).join(' · ');
+
+  return { tag, title };
+}
 
 /** Phases of a forced Retranslate run, rendered on the button that started it. */
 type RetranslatePhase = 'idle' | 'running' | 'success' | 'error';
@@ -130,6 +198,7 @@ async function scanBestFrame(tabId: number): Promise<FrameScanResult> {
  */
 export default function BatchScanPanel({ state, updateState }: BatchScanPanelProps) {
   const [activeSource, setActiveSource] = useState<'page' | 'history'>('page');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'done' | 'failed'>('all');
   const [pageItems, setPageItems] = useState<UnifiedGalleryItem[]>([]);
   const [historyItems, setHistoryItems] = useState<UnifiedGalleryItem[]>([]);
   const [selectedMap, setSelectedMap] = useState<Map<string, UnifiedGalleryItem>>(new Map());
@@ -139,7 +208,7 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
   const [isQueueing, setIsQueueing] = useState(false);
   const [isExportingZip, setIsExportingZip] = useState(false);
   const [needsTabReload, setNeedsTabReload] = useState(false);
-  const [activeJobs, setActiveJobs] = useState<Map<string, string>>(new Map());
+  const [jobDetailsByUrl, setJobDetailsByUrl] = useState<Map<string, QueueJobStatus>>(new Map());
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   /** Progress of the last forced Retranslate, so the button can report Running/Done instead of silence. */
   const [retranslateRun, setRetranslateRun] = useState<RetranslateRun>({ urls: [], phase: 'idle' });
@@ -185,9 +254,9 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
             newestJobs.set(job.srcUrl, job);
           }
         }
-        const jobMap = new Map<string, string>();
-        for (const [url, job] of newestJobs) jobMap.set(url, job.status);
-        setActiveJobs(jobMap);
+        const jobMap = new Map<string, QueueJobStatus>();
+        for (const [url, job] of newestJobs) jobMap.set(url, job);
+        setJobDetailsByUrl(jobMap);
       }
     } catch {}
   }, []);
@@ -211,10 +280,10 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
       if (item.source === 'history' && item.targetLang !== state.targetLang) return false;
       return (
         item.isTranslated ||
-        (queuedHereRef.current.has(item.url) && activeJobs.get(item.url) === 'completed')
+        (queuedHereRef.current.has(item.url) && jobDetailsByUrl.get(item.url)?.status === 'completed')
       );
     },
-    [activeJobs, state.targetLang]
+    [jobDetailsByUrl, state.targetLang]
   );
 
   // Loads translation history records from Dexie
@@ -271,6 +340,9 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
           timestamp: job.timestamp,
           jobId: job.id,
           targetLang: job.targetLang,
+          sourceLang: job.sourceLang,
+          detectedSourceLang: job.detectedSourceLang,
+          errorMessage: job.errorMessage,
         });
       }
 
@@ -491,18 +563,25 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
     setStatusMessage(force ? 'Re-translating pages…' : 'Queueing pages for translation...');
 
     const requestedTargetLang = state.targetLang;
+    const requestedSourceLang = state.sourceLang;
     try {
       const tab = await getActiveTab();
       const res = await chrome.runtime.sendMessage({
         type: 'BATCH_QUEUE_TRANSLATIONS',
-        payload: { urls: urlsToQueue, targetLang: requestedTargetLang, force },
+        payload: {
+          urls: urlsToQueue,
+          sourceLang: requestedSourceLang,
+          targetLang: requestedTargetLang,
+          force,
+        },
         tabId: tab?.id,
       });
 
       if (res?.status === 'success') {
-        // Language the background actually queued, not the one this panel hoped for.
+        // Language pair the background actually queued, not the one this panel hoped for.
         const queuedLang: string = res.targetLang ?? requestedTargetLang;
-        const queuedLangName = getLanguageName(queuedLang);
+        const queuedSourceLang: string = res.sourceLang ?? requestedSourceLang;
+        const queuedPair = `${getLanguageName(queuedSourceLang)} → ${getLanguageName(queuedLang)}`;
         // Pages the background restored from storage are already translated on the page: they get
         // no job row, so they must show Done instead of spinning on a job that will never exist.
         const restoredUrls = new Set<string>(res.restoredUrls ?? []);
@@ -515,7 +594,7 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
         // A forced run replaces what the page shows today: drop the old status so the card reports the
         // new job's progress instead of the previous run's completed row.
         if (force) {
-          setActiveJobs((prev) => {
+          setJobDetailsByUrl((prev) => {
             const next = new Map(prev);
             for (const url of queuedUrls) next.delete(url);
             return next;
@@ -526,17 +605,17 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
         }
         if (rejectedUrls.size > 0) {
           setStatusMessage(
-            `Queued ${count} of ${urlsToQueue.length} pages → ${queuedLangName} — queue limit ${res.capacity ?? MAX_BATCH_QUEUE_CAPACITY} reached. Press Translate again as pages finish.`
+            `Queued ${count} of ${urlsToQueue.length} pages (${queuedPair}) — queue limit ${res.capacity ?? MAX_BATCH_QUEUE_CAPACITY} reached. Press Translate again as pages finish.`
           );
         } else if (restoredUrls.size > 0) {
           setStatusMessage(
             count > 0
-              ? `Restored ${restoredUrls.size} already translated pages. Queued ${count} pages → ${queuedLangName} — starting sequential translation.`
+              ? `Restored ${restoredUrls.size} already translated pages. Queued ${count} pages (${queuedPair}) — starting sequential translation.`
               : `Restored ${restoredUrls.size} already translated pages — nothing left to translate.`
           );
         } else {
           setStatusMessage(
-            `${force ? 'Re-translating' : 'Queued'} ${count} pages → ${queuedLangName}. Starting sequential translation.`
+            `${force ? 'Re-translating' : 'Queued'} ${count} pages (${queuedPair}). Starting sequential translation.`
           );
         }
 
@@ -553,12 +632,16 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
               isTranslated: true,
               status: 'completed' as UnifiedGalleryItem['status'],
               targetLang: queuedLang,
+              sourceLang: queuedSourceLang,
+              errorMessage: undefined,
             };
           }
           return {
             ...item,
             status: (rejectedUrls.has(item.url) ? 'error' : 'queued') as UnifiedGalleryItem['status'],
             targetLang: queuedLang,
+            sourceLang: queuedSourceLang,
+            errorMessage: undefined,
           };
         };
         setPageItems((prev) => prev.map(nextStatus));
@@ -723,7 +806,7 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
   // only once the poll reports a completed job for every URL that run queued.
   useEffect(() => {
     if (retranslateRun.phase !== 'running' || retranslateRun.urls.length === 0) return;
-    const statuses = retranslateRun.urls.map((url) => activeJobs.get(url));
+    const statuses = retranslateRun.urls.map((url) => jobDetailsByUrl.get(url)?.status);
     if (statuses.some((status) => status === 'error')) {
       setRetranslateRun({ urls: [], phase: 'error' });
       setStatusMessage('Retranslate failed on some pages — press Retranslate to try them again.');
@@ -735,10 +818,44 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
     setStatusMessage(
       `Successfully translated ${pageCount} page${pageCount === 1 ? '' : 's'} → ${getLanguageName(state.targetLang)}.`
     );
-  }, [activeJobs, retranslateRun, state.targetLang]);
+  }, [jobDetailsByUrl, retranslateRun, state.targetLang]);
 
   const selectedCountInView = currentViewItems.filter((item) => selectedMap.has(item.id)).length;
-  const totalTranslatedInView = currentViewItems.filter((item) => item.isTranslated).length;
+  const totalTranslatedInView = currentViewItems.filter((item) => isItemTranslated(item)).length;
+  const totalFailedInView = currentViewItems.filter((item) => {
+    const jobStatus = jobDetailsByUrl.get(item.url)?.status || item.status;
+    return jobStatus === 'error' || item.status === 'error';
+  }).length;
+  const totalPendingInView = currentViewItems.length - totalTranslatedInView - totalFailedInView;
+  const visibleItems = currentViewItems.filter((item) => {
+    if (statusFilter === 'all') return true;
+    const jobStatus = jobDetailsByUrl.get(item.url)?.status || item.status;
+    const isErr = jobStatus === 'error' || item.status === 'error';
+    const isFinished = isItemTranslated(item);
+    if (statusFilter === 'done') return isFinished;
+    if (statusFilter === 'failed') return isErr;
+    return !isFinished && !isErr;
+  });
+  // A failed job's reason must outrank the stale "Queued…" feedback once the queue is idle, so the
+  // user sees why the card stopped instead of guessing from the Retry badge.
+  const failedJobWithReason = currentViewItems.find((item) => {
+    const detail = jobDetailsByUrl.get(item.url);
+    return (detail?.status === 'error' || item.status === 'error')
+      && Boolean(detail?.errorMessage ?? item.errorMessage);
+  });
+  const errorNotice = !isQueueing && !isScanning && !isFastScanning && failedJobWithReason
+    ? `Translation failed: ${jobDetailsByUrl.get(failedJobWithReason.url)?.errorMessage ?? failedJobWithReason.errorMessage}`
+    : null;
+  const selectUntranslatedInView = () => {
+    setSelectedMap((prev) => {
+      const next = new Map(prev);
+      for (const item of currentViewItems) {
+        if (isItemTranslated(item)) next.delete(item.id);
+        else next.set(item.id, item);
+      }
+      return next;
+    });
+  };
   const readyToExportCount = selectedList.length > 0
     ? selectedList.filter((item) => item.isTranslated && item.translatedUrl).length
     : totalTranslatedInView;
@@ -747,44 +864,48 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
     <div className="flex flex-col gap-2.5 text-xs">
       {/* Language pair belongs to the pages this tab queues: changing it here re-opens pages that
           were only translated for the previous target language. */}
-      <LanguageSelector state={state} updateState={updateState} />
+      <LanguageSelector state={state} updateState={updateState} compact />
 
       {/* Dual-Source Segmented Control Switcher */}
-      <div className="flex p-0.5 rounded-lg bg-[var(--color-paper)] border border-[var(--color-dust)] border-opacity-30 text-xs">
+      <div className="flex rounded-lg border border-[var(--color-dust)]/30 bg-[var(--color-vellum)] p-0.5 text-xs">
         <button
           type="button"
-          onClick={() => setActiveSource('page')}
-          className={`flex-1 py-1 px-1.5 rounded-md font-semibold transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap text-[11px] ${
+          onClick={() => {
+            setActiveSource('page');
+            setStatusFilter('all');
+          }}
+          className={`flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
             activeSource === 'page'
-              ? 'bg-[var(--color-vellum)] text-[var(--color-ink)] shadow-sm'
+              ? 'bg-[var(--color-paper)] text-[var(--color-ink)]'
               : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
           }`}
         >
-          <Layers size={13} className={activeSource === 'page' ? 'text-[var(--color-editorial)]' : ''} />
+          <Layers size={13} strokeWidth={1.5} className={activeSource === 'page' ? 'text-[var(--color-editorial)]' : ''} />
           <span>Current Page</span>
-          <span className="font-mono text-[10px] opacity-75 font-normal">({pageItems.length})</span>
+          <span className="font-mono text-[10px] tabular-nums opacity-75">({pageItems.length})</span>
         </button>
         <button
           type="button"
           onClick={() => {
             setActiveSource('history');
+            setStatusFilter('all');
             void loadHistoryItems();
           }}
-          className={`flex-1 py-1 px-1.5 rounded-md font-semibold transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap text-[11px] ${
+          className={`flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
             activeSource === 'history'
-              ? 'bg-[var(--color-vellum)] text-[var(--color-ink)] shadow-sm'
+              ? 'bg-[var(--color-paper)] text-[var(--color-ink)]'
               : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
           }`}
         >
-          <History size={13} className={activeSource === 'history' ? 'text-[var(--color-editorial)]' : ''} />
+          <History size={13} strokeWidth={1.5} className={activeSource === 'history' ? 'text-[var(--color-editorial)]' : ''} />
           <span>History</span>
-          <span className="font-mono text-[10px] opacity-75 font-normal">({historyItems.length})</span>
+          <span className="font-mono text-[10px] tabular-nums opacity-75">({historyItems.length})</span>
         </button>
       </div>
 
       {/* Top Controls Toolbar */}
-      <div className="p-2.5 rounded bg-[var(--color-vellum)] border border-[var(--color-dust)] border-opacity-30 flex items-center justify-between gap-2">
-        <label className="flex items-center gap-1.5 cursor-pointer font-medium select-none min-w-0">
+      <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--color-dust)]/30 bg-[var(--color-vellum)] px-2.5 py-2">
+        <label className="flex min-w-0 select-none items-center gap-1.5 font-medium cursor-pointer">
           <input
             type="checkbox"
             checked={isAllInViewSelected}
@@ -792,32 +913,34 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
             disabled={currentViewItems.length === 0}
             className="rounded border-[var(--color-dust)] text-[var(--color-editorial)] focus:ring-0 cursor-pointer"
           />
-          <span className="font-mono text-[11px] text-[var(--color-ink)] truncate">
+          <span className="truncate font-mono text-[11px] tabular-nums text-[var(--color-ink)]">
             {selectedCountInView} / {currentViewItems.length} pages
             {selectedList.length > 0 && selectedList.length !== selectedCountInView && (
-              <span className="text-[var(--color-editorial)] font-semibold ml-1">
+              <span className="ml-1 font-medium text-[var(--color-editorial)]">
                 ({selectedList.length} total selected)
               </span>
             )}
           </span>
         </label>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex shrink-0 items-center gap-1.5">
           {activeSource === 'page' ? (
             <>
               <button
+                type="button"
                 onClick={scanPages}
                 disabled={isScanning || isFastScanning}
-                className="p-1 rounded hover:bg-[var(--color-paper)] text-[var(--color-muted)] hover:text-[var(--color-ink)] transition-colors cursor-pointer"
+                className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--color-muted)] transition-colors hover:bg-[var(--color-paper)] hover:text-[var(--color-ink)] cursor-pointer"
                 title="Rescan current page DOM"
               >
-                <RotateCcw size={14} className={isScanning ? 'animate-spin' : ''} />
+                <RotateCcw size={14} strokeWidth={1.5} className={isScanning ? 'animate-spin' : ''} />
               </button>
 
               <button
+                type="button"
                 onClick={isFastScanning ? handleCancelFastScan : handleFastScan}
                 disabled={isScanning}
-                className="px-2 py-1 rounded bg-[var(--color-paper)] hover:bg-[var(--color-accent-fill)] hover:text-white border border-[var(--color-dust)] border-opacity-30 font-semibold transition-all flex items-center gap-1 text-[11px] cursor-pointer shadow-sm disabled:opacity-50"
+                className="flex h-7 items-center gap-1 rounded-md border border-[var(--color-dust)]/35 bg-[var(--color-paper)] px-2 text-[11px] font-medium transition-colors hover:border-[var(--color-editorial)]/60 hover:text-[var(--color-editorial)] cursor-pointer disabled:opacity-50"
                 title={
                   isFastScanning
                     ? 'Stop the sweep and keep the pages found so far'
@@ -827,36 +950,106 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
                 {isFastScanning ? (
                   <Square size={12} className="fill-current" />
                 ) : (
-                  <Zap size={12} className="text-amber-500" />
+                  <Zap size={12} strokeWidth={1.5} className="text-[var(--color-editorial)]" />
                 )}
                 <span>{isFastScanning ? 'Stop' : 'Fast Scan'}</span>
               </button>
             </>
           ) : (
             <button
+              type="button"
               onClick={loadHistoryItems}
               disabled={isLoadingHistory}
-              className="px-2 py-1 rounded bg-[var(--color-paper)] hover:bg-[var(--color-accent-fill)] hover:text-white border border-[var(--color-dust)] border-opacity-30 font-semibold transition-all flex items-center gap-1 text-[11px] cursor-pointer shadow-sm disabled:opacity-50"
+              className="flex h-7 items-center gap-1 rounded-md border border-[var(--color-dust)]/35 bg-[var(--color-paper)] px-2 text-[11px] font-medium transition-colors hover:border-[var(--color-editorial)]/60 hover:text-[var(--color-editorial)] cursor-pointer disabled:opacity-50"
               title="Refresh saved translation history"
             >
-              <RotateCcw size={12} className={isLoadingHistory ? 'animate-spin' : ''} />
+              <RotateCcw size={12} strokeWidth={1.5} className={isLoadingHistory ? 'animate-spin' : ''} />
               <span>Refresh</span>
             </button>
           )}
         </div>
       </div>
 
+      {/* Status Filter Bar (shown when pages exist so users can isolate pending/failed pages) */}
+      {currentViewItems.length > 0 && (totalTranslatedInView > 0 || totalFailedInView > 0) ? (
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setStatusFilter('all')}
+              className={`h-6 rounded-md border px-2 font-mono text-[10px] font-medium tabular-nums transition-colors cursor-pointer ${
+                statusFilter === 'all'
+                  ? 'border-[var(--color-editorial)]/45 bg-[var(--color-editorial)]/10 text-[var(--color-editorial)]'
+                  : 'border-transparent text-[var(--color-muted)] hover:bg-[var(--color-vellum)] hover:text-[var(--color-ink)]'
+              }`}
+            >
+              {`All ${currentViewItems.length}`}
+            </button>
+            {totalPendingInView > 0 ? (
+              <button
+                type="button"
+                onClick={() => setStatusFilter('pending')}
+                className={`h-6 rounded-md border px-2 font-mono text-[10px] font-medium tabular-nums transition-colors cursor-pointer ${
+                  statusFilter === 'pending'
+                    ? 'border-[var(--color-editorial)]/45 bg-[var(--color-editorial)]/10 text-[var(--color-editorial)]'
+                    : 'border-transparent text-[var(--color-muted)] hover:bg-[var(--color-vellum)] hover:text-[var(--color-ink)]'
+                }`}
+              >
+                {`Pending ${totalPendingInView}`}
+              </button>
+            ) : null}
+            {totalTranslatedInView > 0 ? (
+              <button
+                type="button"
+                onClick={() => setStatusFilter('done')}
+                className={`h-6 rounded-md border px-2 font-mono text-[10px] font-medium tabular-nums transition-colors cursor-pointer ${
+                  statusFilter === 'done'
+                    ? 'border-[var(--color-editorial)]/45 bg-[var(--color-editorial)]/10 text-[var(--color-editorial)]'
+                    : 'border-transparent text-[var(--color-muted)] hover:bg-[var(--color-vellum)] hover:text-[var(--color-ink)]'
+                }`}
+              >
+                {`Translated ${totalTranslatedInView}`}
+              </button>
+            ) : null}
+            {totalFailedInView > 0 ? (
+              <button
+                type="button"
+                onClick={() => setStatusFilter('failed')}
+                className={`h-6 rounded-md border px-2 font-mono text-[10px] font-medium tabular-nums transition-colors cursor-pointer ${
+                  statusFilter === 'failed'
+                    ? 'border-rose-500/45 bg-rose-500/10 text-rose-500'
+                    : 'border-transparent text-[var(--color-muted)] hover:bg-[var(--color-vellum)] hover:text-[var(--color-ink)]'
+                }`}
+              >
+                {`Failed ${totalFailedInView}`}
+              </button>
+            ) : null}
+          </div>
+
+          {totalPendingInView > 0 && totalTranslatedInView > 0 ? (
+            <button
+              type="button"
+              onClick={selectUntranslatedInView}
+              className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--color-editorial)] transition-colors hover:bg-[var(--color-vellum)] cursor-pointer"
+            >
+              Untranslated
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* Tab Reload Needed Prompt */}
       {needsTabReload && activeSource === 'page' && (
-        <div className="p-2.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-600 dark:text-amber-400 flex flex-col gap-2">
+        <div className="flex flex-col gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-amber-600 dark:text-amber-400">
           <div className="flex items-start gap-2">
-            <AlertCircle size={15} className="shrink-0 mt-0.5 text-amber-500" />
+            <AlertCircle size={15} strokeWidth={1.5} className="mt-0.5 shrink-0 text-amber-500" />
             <div className="text-[11px] leading-snug">
-              <p className="font-semibold text-[var(--color-ink)]">Extension Updated</p>
-              <p className="opacity-80 mt-0.5">Please reload this tab to connect the updated extension.</p>
+              <p className="font-medium text-[var(--color-ink)]">Extension updated</p>
+              <p className="mt-0.5 opacity-80">Reload this tab to reconnect the extension.</p>
             </div>
           </div>
           <button
+            type="button"
             onClick={async () => {
               const tab = await getActiveTab();
               if (tab?.id) {
@@ -864,7 +1057,7 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
                 window.close();
               }
             }}
-            className="w-full py-1 bg-amber-500 text-black font-bold rounded text-[11px] cursor-pointer hover:bg-amber-400 transition-colors shadow-sm"
+            className="h-7 w-full rounded-md bg-amber-500 text-[11px] font-medium text-black transition-colors hover:bg-amber-400 cursor-pointer"
           >
             Reload Tab Now
           </button>
@@ -872,139 +1065,175 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
       )}
 
       {/* Status Feedback Banner */}
-      {statusMessage && (
-        <div className="py-1 px-2 rounded bg-[var(--color-paper)] text-[10px] text-[var(--color-muted)] border border-[var(--color-dust)] border-opacity-20 flex items-center gap-1.5 animate-fadeIn">
-          <span className="w-1.5 h-1.5 rounded-full bg-[var(--color-accent-fill)] shrink-0 animate-ping" />
-          <span className="truncate">{statusMessage}</span>
+      {(errorNotice || statusMessage) && (
+        <div
+          className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+            errorNotice
+              ? 'border-rose-500/30 bg-rose-500/10 text-rose-500'
+              : 'border-[var(--color-dust)]/25 bg-[var(--color-vellum)] text-[var(--color-muted)]'
+          }`}
+        >
+          <span
+            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+              errorNotice ? 'bg-rose-500' : 'bg-[var(--color-editorial)]'
+            }`}
+          />
+          <span className="truncate">{errorNotice ?? statusMessage}</span>
         </div>
       )}
 
       {/* Scrollable Thumbnail Gallery */}
-      <div className="max-h-72 overflow-y-auto pr-1">
+      <div className="max-h-64 overflow-y-auto pr-0.5">
         {isScanning || (activeSource === 'history' && isLoadingHistory && historyItems.length === 0) ? (
-          <div className="py-12 flex flex-col items-center justify-center text-[var(--color-muted)] gap-2">
-            <Loader size={20} className="animate-spin text-[var(--color-editorial)]" />
-            <span className="text-[11px]">
+          <div className="flex flex-col items-center justify-center gap-2 py-12 text-[var(--color-muted)]">
+            <Loader size={18} strokeWidth={1.5} className="animate-spin text-[var(--color-editorial)]" />
+            <span className="text-xs">
               {activeSource === 'page' ? 'Detecting comic panels on page…' : 'Loading saved history…'}
             </span>
           </div>
-        ) : currentViewItems.length === 0 ? (
-          <div className="py-8 px-4 flex flex-col items-center justify-center text-center text-[var(--color-muted)]">
-            <BookOpen size={28} className="mb-2 opacity-50" />
-            <p className="font-semibold text-xs text-[var(--color-ink)]">
-              {activeSource === 'page' ? 'No Comic Panels Detected' : 'No Saved History Yet'}
+        ) : visibleItems.length === 0 ? (
+          <div className="flex flex-col items-center justify-center px-4 py-8 text-center text-[var(--color-muted)]">
+            <BookOpen size={24} strokeWidth={1.5} className="mb-2 opacity-50" />
+            <p className="text-xs font-medium text-[var(--color-ink)]">
+              {currentViewItems.length > 0
+                ? 'No pages match this filter'
+                : activeSource === 'page'
+                  ? 'No comic panels detected'
+                  : 'No saved history yet'}
             </p>
-            <p className="text-[11px] mt-1 leading-relaxed opacity-80">
-              {activeSource === 'page'
-                ? 'Try running Fast Scan to scroll through virtualized readers, or check page elements.'
-                : 'Translated images will automatically save here so you can re-open or export them later.'}
+            <p className="mt-1 text-[11px] leading-relaxed opacity-80">
+              {currentViewItems.length > 0
+                ? 'Choose All to view every page in this chapter.'
+                : activeSource === 'page'
+                  ? 'Try running Fast Scan to scroll through virtualized readers.'
+                  : 'Translated images save here so you can reopen or export them later.'}
             </p>
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-2">
-            {currentViewItems.map((item, idx) => {
+            {visibleItems.map((item) => {
+              const idx = currentViewItems.indexOf(item);
               const isSelected = selectedMap.has(item.id);
-              const jobStatus = activeJobs.get(item.url) || item.status;
+              const liveJobDetail = jobDetailsByUrl.get(item.url);
+              const jobDetail = item.source === 'history' && liveJobDetail?.id !== item.jobId
+                ? undefined
+                : liveJobDetail;
+              const jobStatus = jobDetail?.status || item.status;
               const isProcessing = jobStatus === 'processing' || jobStatus === 'downloading';
               const isQueued = jobStatus === 'queued';
               const isDone = isItemTranslated(item);
               const isError = jobStatus === 'error' || item.status === 'error';
+              const jobErrorMessage = jobDetail?.errorMessage ?? item.errorMessage;
+              const jobLanguage = formatJobLanguage(
+                jobDetail?.sourceLang ?? item.sourceLang,
+                jobDetail?.targetLang ?? item.targetLang,
+                jobDetail?.detectedSourceLang ?? item.detectedSourceLang,
+              );
 
               return (
                 <div
                   key={item.id}
                   onClick={() => toggleItemSelection(item)}
-                  className={`group relative rounded-lg border overflow-hidden cursor-pointer transition-all select-none ${
+                  title={isError && jobErrorMessage ? `Translation failed: ${jobErrorMessage}` : undefined}
+                  className={`group relative cursor-pointer select-none overflow-hidden rounded-lg border transition-colors ${
                     isSelected
-                      ? 'border-[var(--color-editorial)] shadow-md ring-1 ring-[var(--color-editorial)] ring-opacity-50'
-                      : 'border-[var(--color-dust)] border-opacity-30 hover:border-opacity-60 bg-[var(--color-paper)]'
+                      ? 'border-[var(--color-editorial)] bg-[var(--color-vellum)]'
+                      : 'border-[var(--color-dust)]/30 bg-[var(--color-vellum)] hover:border-[var(--color-dust)]/70'
                   }`}
                 >
                   {/* Badge: Index & Source Provenance */}
-                  <div className="absolute top-1 left-1 z-10 flex items-center gap-1">
-                    <span className="bg-black/75 backdrop-blur text-white text-[9px] font-mono px-1.5 py-0.5 rounded font-bold">
+                  <div className="absolute left-1.5 top-1.5 z-10 flex items-center gap-1">
+                    <span className="rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-white">
                       #{idx + 1}
                     </span>
-                    <span
-                      className={`text-[8px] font-semibold uppercase px-1 py-0.5 rounded backdrop-blur ${
-                        item.source === 'history'
-                          ? 'bg-purple-900/80 text-purple-200 border border-purple-400/30'
-                          : 'bg-slate-900/80 text-slate-300 border border-slate-500/30'
-                      }`}
-                    >
-                      {item.source}
-                    </span>
+                    {item.source === 'history' ? (
+                      <span className="rounded border border-white/15 bg-black/70 px-1 py-0.5 text-[9px] font-medium text-white/80">
+                        History
+                      </span>
+                    ) : null}
                   </div>
 
                   {/* Checkbox */}
-                  <div className="absolute top-1 right-1 z-10 bg-black/60 backdrop-blur rounded p-0.5">
+                  <div className="absolute right-1.5 top-1.5 z-10 rounded bg-black/65 p-0.5">
                     {isSelected ? (
-                      <CheckSquare size={14} className="text-[var(--color-editorial)]" />
+                      <CheckSquare size={14} strokeWidth={1.5} className="text-[var(--color-editorial)]" />
                     ) : (
-                      <Square size={14} className="text-white/60" />
+                      <Square size={14} strokeWidth={1.5} className="text-white/70" />
                     )}
                   </div>
 
                   {/* Image Preview Container */}
-                  <div className="w-full h-32 bg-black/20 flex items-center justify-center overflow-hidden relative">
+                  <div className="relative flex h-28 w-full items-center justify-center overflow-hidden bg-black/20">
                     <img
                       src={item.thumbnailUrl}
                       alt={`Page ${idx + 1}`}
                       loading="lazy"
                       decoding="async"
-                      className="w-full h-full object-cover"
+                      className="h-full w-full object-cover"
                       onError={(e) => {
                         (e.target as HTMLImageElement).style.opacity = '0.3';
                       }}
                     />
 
                     {/* Status Overlay Badge */}
-                    <div className="absolute bottom-1 right-1 bg-black/80 backdrop-blur text-white text-[9px] font-mono px-1 py-0.5 rounded flex items-center gap-1">
+                    <div className="absolute bottom-1.5 right-1.5 flex items-center gap-1 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[9px] text-white">
                       {/* A running job outranks the Done badge: a page translated earlier still shows
                           its old artwork until the new job lands, so claiming Done hides the work. */}
                       {isProcessing ? (
                         <>
                           <Loader size={10} className="animate-spin text-amber-400" />
-                          <span className="text-amber-300 font-semibold">Processing</span>
+                          <span className="font-medium text-amber-300">Processing</span>
                         </>
                       ) : isQueued ? (
                         <>
                           <Clock size={10} className="text-sky-400" />
-                          <span className="text-sky-300 font-semibold">Queued</span>
+                          <span className="font-medium text-sky-300">Queued</span>
                         </>
                       ) : isDone ? (
                         <>
                           <Check size={10} className="text-emerald-400" />
-                          <span className="text-emerald-300 font-semibold">Done</span>
+                          <span className="font-medium text-emerald-300">Done</span>
                         </>
                       ) : isError ? (
                         <>
                           <AlertCircle size={10} className="text-rose-400" />
-                          <span className="text-rose-300 font-semibold">Retry</span>
+                          <span className="font-medium text-rose-300" title={jobErrorMessage}>
+                            Retry
+                          </span>
                         </>
                       ) : (
-                        <span className="opacity-75">Ready</span>
+                        <span className="opacity-80">Ready</span>
                       )}
                     </div>
                   </div>
 
                   {/* Dimension / Timestamp Footer */}
-                  <div className="px-1.5 py-1 flex items-center justify-between text-[10px] font-mono text-[var(--color-muted)] bg-[var(--color-paper)] border-t border-[var(--color-dust)] border-opacity-20">
-                    <span>
-                      {item.source === 'history' && item.timestamp
-                        ? new Date(item.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-                        : item.width > 0
-                        ? `${item.width}×${item.height}`
-                        : '...'}
-                    </span>
+                  <div className="flex items-center justify-between gap-1.5 border-t border-[var(--color-dust)]/20 bg-[var(--color-paper)] px-2 py-1 font-mono text-[10px] tabular-nums text-[var(--color-muted)]">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate">
+                        {item.source === 'history' && item.timestamp
+                          ? new Date(item.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                          : item.width > 0
+                            ? `${item.width}×${item.height}`
+                            : '…'}
+                      </span>
+                      {jobLanguage ? (
+                        <span
+                          title={jobLanguage.title}
+                          className="shrink-0 rounded border border-[var(--color-dust)]/30 bg-[var(--color-vellum)] px-1 py-px text-[9px] font-medium text-[var(--color-editorial)]"
+                        >
+                          {jobLanguage.tag}
+                        </span>
+                      ) : null}
+                    </div>
                     {isProcessing ? (
-                      <span className="text-amber-500 font-bold">Translating</span>
+                      <span className="font-medium text-amber-500">Translating</span>
                     ) : isQueued ? (
-                      <span className="text-sky-500 font-bold">Queued</span>
+                      <span className="font-medium text-sky-500">Queued</span>
                     ) : isDone ? (
-                      <span className="text-emerald-500 font-bold">Translated</span>
+                      <span className="font-medium text-emerald-500">Translated</span>
                     ) : isError ? (
-                      <span className="text-rose-400 font-bold">Failed</span>
+                      <span className="font-medium text-rose-400">Failed</span>
                     ) : null}
                   </div>
                 </div>
@@ -1018,82 +1247,83 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
       <div className="flex flex-col gap-2 pt-1">
         {/* Smart Translate Button (Skips Already Translated, Retries Failed) */}
         <button
+          type="button"
           onClick={handleQueueSelected}
           disabled={isQueueing || pendingToTranslate.length === 0 || selectedList.length === 0}
-          className="w-full py-2 bg-[var(--color-accent-fill)] text-white font-bold rounded hover:opacity-90 transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-md disabled:bg-[var(--color-vellum)] disabled:text-[var(--color-muted)] disabled:shadow-none disabled:cursor-not-allowed text-xs"
+          className="flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-[var(--color-accent-fill)] text-xs font-medium text-white transition-colors hover:opacity-90 cursor-pointer disabled:cursor-not-allowed disabled:bg-[var(--color-vellum)] disabled:text-[var(--color-muted)]"
         >
           {isQueueing ? (
-            <Loader size={14} className="animate-spin" />
+            <Loader size={14} strokeWidth={1.5} className="animate-spin" />
           ) : (
-            <Sparkles size={14} />
+            <Layers size={14} strokeWidth={1.5} />
           )}
-          <span>
+          <span className="tabular-nums">
             {isQueueing
               ? 'Queueing Pages…'
               : selectedList.length === 0
-              ? 'Select Pages to Translate'
-              : pendingToTranslate.length > 0
-              ? skippedCount > 0
-                ? `Translate ${pendingToTranslate.length} Pages (${skippedCount} already done)`
-                : `Translate ${pendingToTranslate.length} Selected Pages`
-              : `All ${selectedList.length} Selected Pages Done`}
+                ? 'Select Pages to Translate'
+                : pendingToTranslate.length > 0
+                  ? skippedCount > 0
+                    ? `Translate ${pendingToTranslate.length} Pages (${skippedCount} already done)`
+                    : `Translate ${pendingToTranslate.length} Selected Pages`
+                  : `All ${selectedList.length} Selected Pages Done`}
           </span>
         </button>
 
-        {/* Retranslate: the escape hatch from a page that already shows the wrong run. It ignores
-            both the Done state and every stored page, so a selection baked in another language (or
-            before the language was recorded) is translated again instead of being restored. */}
+        {/* Retranslate: ignores Done state and stored pages to translate again into targetLang */}
         <button
+          type="button"
           onClick={handleRetranslateSelected}
           disabled={isQueueing || selectedList.length === 0}
-          className={`w-full py-1.5 px-2 font-semibold rounded border transition-colors flex items-center justify-center gap-1.5 text-xs cursor-pointer shadow-sm disabled:opacity-50 disabled:cursor-not-allowed ${
+          className={`flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${
             retranslateRun.phase === 'success'
-              ? 'bg-emerald-500/10 border-emerald-500 text-emerald-600'
+              ? 'border-emerald-500 bg-emerald-500/10 text-emerald-600'
               : retranslateRun.phase === 'error'
-              ? 'bg-rose-500/10 border-rose-500 text-rose-600'
-              : 'bg-[var(--color-vellum)] text-[var(--color-ink)] border-[var(--color-dust)] border-opacity-30 hover:border-[var(--color-editorial)] hover:text-[var(--color-editorial)]'
+                ? 'border-rose-500 bg-rose-500/10 text-rose-600'
+                : 'border-[var(--color-dust)]/35 bg-[var(--color-vellum)] text-[var(--color-ink)] hover:border-[var(--color-editorial)]/60 hover:text-[var(--color-editorial)]'
           }`}
           title={
             retranslateRun.phase === 'success'
               ? `Successfully translated into ${getLanguageName(state.targetLang)} — press again to translate these pages one more time`
               : retranslateRun.phase === 'running'
-              ? `Translating ${retranslateRun.urls.length} page(s) again into ${getLanguageName(state.targetLang)}`
-              : selectedList.length === 0
-              ? 'Select the pages to translate again'
-              : `Ignore saved pages and translate ${selectedList.length} selected pages again into ${getLanguageName(state.targetLang)}`
+                ? `Translating ${retranslateRun.urls.length} page(s) again into ${getLanguageName(state.targetLang)}`
+                : selectedList.length === 0
+                  ? 'Select the pages to translate again'
+                  : `Ignore saved pages and translate ${selectedList.length} selected pages again into ${getLanguageName(state.targetLang)}`
           }
         >
           {retranslateRun.phase === 'running' ? (
-            <Loader size={13} className="animate-spin text-amber-500 shrink-0" />
+            <Loader size={13} strokeWidth={1.5} className="shrink-0 animate-spin text-amber-500" />
           ) : retranslateRun.phase === 'success' ? (
-            <Check size={13} className="text-emerald-600 shrink-0" />
+            <Check size={13} strokeWidth={1.5} className="shrink-0 text-emerald-600" />
           ) : (
-            <RotateCcw size={13} className="text-[var(--color-editorial)] shrink-0" />
+            <RotateCcw size={13} strokeWidth={1.5} className="shrink-0 text-[var(--color-editorial)]" />
           )}
-          <span className="truncate">
+          <span className="truncate tabular-nums">
             {retranslateRun.phase === 'running'
               ? 'Retranslating…'
               : retranslateRun.phase === 'success'
-              ? 'Successfully translated'
-              : selectedList.length === 0
-              ? 'Retranslate Selected Pages'
-              : `Retranslate ${selectedList.length} Page${selectedList.length === 1 ? '' : 's'} → ${getLanguageName(state.targetLang)}`}
+                ? 'Successfully translated'
+                : selectedList.length === 0
+                  ? 'Retranslate Selected Pages'
+                  : `Retranslate ${selectedList.length} Page${selectedList.length === 1 ? '' : 's'} → ${getLanguageName(state.targetLang)}`}
           </span>
         </button>
 
-        {/* Secondary Action Row: Open Reader & Export ZIP (Permanent, Never Disappears) */}
+        {/* Secondary Action Row: Open Reader & Export ZIP */}
         <div className="grid grid-cols-2 gap-2">
           <button
+            type="button"
             onClick={handleOpenReaderForSelected}
-            className="py-1.5 px-2 bg-[var(--color-vellum)] text-[var(--color-ink)] border border-[var(--color-dust)] border-opacity-30 font-semibold rounded hover:border-[var(--color-editorial)] hover:text-[var(--color-editorial)] transition-colors flex items-center justify-center gap-1.5 text-xs cursor-pointer shadow-sm truncate"
+            className="flex h-8 items-center justify-center gap-1.5 truncate rounded-lg border border-[var(--color-dust)]/35 bg-[var(--color-vellum)] px-2 text-xs font-medium text-[var(--color-ink)] transition-colors hover:border-[var(--color-editorial)]/60 hover:text-[var(--color-editorial)] cursor-pointer"
             title={
               selectedList.length > 0
                 ? `Open reader displaying ${selectedList.length} selected pages`
                 : `Open reader displaying all ${currentViewItems.length} pages`
             }
           >
-            <BookOpen size={13} className="text-[var(--color-editorial)] shrink-0" />
-            <span className="truncate">
+            <BookOpen size={13} strokeWidth={1.5} className="shrink-0 text-[var(--color-editorial)]" />
+            <span className="truncate tabular-nums">
               {selectedList.length > 0
                 ? `Reader (${selectedList.length})`
                 : `Open Reader (${currentViewItems.length})`}
@@ -1101,9 +1331,10 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
           </button>
 
           <button
+            type="button"
             onClick={handleExportZipForSelected}
             disabled={isExportingZip || readyToExportCount === 0}
-            className="py-1.5 px-2 bg-[var(--color-vellum)] text-[var(--color-ink)] border border-[var(--color-dust)] border-opacity-30 font-semibold rounded hover:border-[var(--color-editorial)] hover:text-[var(--color-editorial)] transition-colors flex items-center justify-center gap-1.5 text-xs cursor-pointer shadow-sm disabled:opacity-50 disabled:cursor-not-allowed truncate"
+            className="flex h-8 items-center justify-center gap-1.5 truncate rounded-lg border border-[var(--color-dust)]/35 bg-[var(--color-vellum)] px-2 text-xs font-medium text-[var(--color-ink)] transition-colors hover:border-[var(--color-editorial)]/60 hover:text-[var(--color-editorial)] cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
             title={
               readyToExportCount === 0
                 ? 'No translated pages ready to export yet'
@@ -1111,14 +1342,12 @@ export default function BatchScanPanel({ state, updateState }: BatchScanPanelPro
             }
           >
             {isExportingZip ? (
-              <Loader size={13} className="animate-spin text-[var(--color-editorial)] shrink-0" />
+              <Loader size={13} strokeWidth={1.5} className="shrink-0 animate-spin text-[var(--color-editorial)]" />
             ) : (
-              <Archive size={13} className="text-[var(--color-editorial)] shrink-0" />
+              <Archive size={13} strokeWidth={1.5} className="shrink-0 text-[var(--color-editorial)]" />
             )}
-            <span className="truncate">
-              {isExportingZip
-                ? 'Exporting…'
-                : `Export ZIP (${readyToExportCount})`}
+            <span className="truncate tabular-nums">
+              {isExportingZip ? 'Exporting…' : `Export ZIP (${readyToExportCount})`}
             </span>
           </button>
         </div>

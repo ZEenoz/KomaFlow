@@ -5,7 +5,9 @@ import { isPipelineAuditEnabled, logPipelineAudit } from './pipelineAudit';
 import type { PopupState, ModelInitializationStage, JobLanguages } from '../../shared/types';
 import { OcrManager, type InitializationLifecycleCallback, type OcrTier } from './OcrManager';
 import { DEFAULT_OCR_TIER_ID } from '../../shared/ocrTiers';
-import { TranslationManager, translationManager as defaultTranslationManager } from './TranslationManager';
+import { TranslationManager, translationManager as defaultTranslationManager, returnedPageUntranslated } from './TranslationManager';
+import { detectDominantPageScript } from '../../shared/utils/sourceLanguageHint';
+import { lacksTargetScript } from '../../shared/utils/textCleaning';
 import { InpaintManager } from './InpaintManager';
 import type { InpaintTier } from './InpaintManager';
 import type { Point2D } from '../engines/inpaint/BaseInpaintEngine';
@@ -157,6 +159,43 @@ export class PipelineOrchestrator {
   }
 
   /**
+   * Refuses a translation that came back blank or without a single letter of the declared target
+   * script.
+   *
+   * An engine can answer with an empty list or empty strings instead of a translation. Falling
+   * through would substitute the raw OCR text and cache that page as completed. The waterfall can
+   * also return a clean answer that is still the source language wearing cosmetic changes, and the
+   * echo gates only catch that when the writing systems differ. A non-Latin target such as Thai
+   * proves the failure on its own: if every translatable line came back with no target-script
+   * letter, baking and caching the page as Thai would paint untranslated source text. Latin and
+   * unknown targets never fail the script check because `lacksTargetScript` cannot judge them.
+   *
+   * @param sourceTexts - Lines that were handed to the translation waterfall.
+   * @param translatedTexts - Lines the waterfall returned, index-aligned with `sourceTexts`.
+   * @param sourceLang - Source language declared for the request, or `auto`.
+   * @param targetLang - Target language declared for the request.
+   * @throws {Error} When every translatable line is blank or lacks the declared target's writing
+   *   system.
+   */
+  private assertTranslatedPageUsesTargetScript(
+    sourceTexts: readonly string[],
+    translatedTexts: readonly string[],
+    sourceLang: string,
+    targetLang: string
+  ): void {
+    if (sourceTexts.length === 0) return;
+    if (translatedTexts.every((text) => !text.trim())) {
+      throw new Error('Translation returned empty output; refusing to save untranslated page.');
+    }
+    if (!returnedPageUntranslated(sourceTexts, translatedTexts, sourceLang, targetLang)) return;
+    const anyLineLacksTargetScript = sourceTexts.some((source, index) =>
+      lacksTargetScript(source, translatedTexts[index] ?? '', targetLang)
+    );
+    if (!anyLineLacksTargetScript) return;
+    throw new Error(`Translation returned no ${targetLang} text; refusing to save untranslated page.`);
+  }
+
+  /**
    * Reads the project from IndexedDB, extracts text using OCR, runs the TranslationManager Waterfall, 
    * cleans the image using InpaintManager, and saves the output back to the database.
    * 
@@ -209,9 +248,12 @@ export class PipelineOrchestrator {
 
       // 1. Fetch user config
       const popupState = await new Promise<PopupState | undefined>((resolve) => {
-        chrome.runtime.sendMessage({ type: 'GET_POPUP_STATE' }, (response) => {
-          resolve(response as PopupState | undefined);
-        });
+        chrome.runtime.sendMessage(
+          { type: 'GET_POPUP_STATE', target: 'background', source: 'offscreen', request: true },
+          (response) => {
+            resolve(response as PopupState | undefined);
+          }
+        );
       });
       const requestedInpaintTier = popupState?.activeInpaintId || 'none';
       const inpaintTier = await this.resolveInstalledInpaintTier(requestedInpaintTier);
@@ -361,6 +403,15 @@ export class PipelineOrchestrator {
         });
       }
 
+      // The writing system actually found on the page, recorded next to the resolved pair so a
+      // wrong source hint, or an `auto` run, stays diagnosable after the fact.
+      const detectedScript = detectDominantPageScript(ocrResult.texts);
+      const detectedSourceLang = detectedScript.langId ?? detectedScript.script;
+      console.log(
+        `[PipelineOrchestrator] Job ${jobId} OCR script ${detectedScript.label} (${detectedSourceLang}) ` +
+        `for the ${sourceLang} → ${targetLang} pair.`
+      );
+
       // Per-bubble text color detection from the ORIGINAL image (before any
       // inpainting erases the glyphs). Best-effort: nulls and failures fall back
       // to the render-time background-adaptive black/white picker.
@@ -422,15 +473,22 @@ export class PipelineOrchestrator {
             if (import.meta.env.DEV) {
               console.log(`[PipelineOrchestrator] Translation branch finished in ${(performance.now() - stage2Start).toFixed(2)}ms.`);
             }
+            // A page the engine answered without the target script is not a translation; fail the
+            // job before its source text is baked or cached as the requested language.
+            const translatedTextsOnly = translatableIndices.map((_index, position) =>
+              r?.[position] ?? ''
+            );
+            this.assertTranslatedPageUsesTargetScript(
+              translatableTexts,
+              translatedTextsOnly,
+              sourceLang,
+              targetLang
+            );
             const merged = [...ocrResult.texts];
             translatableIndices.forEach((index, position) => {
               merged[index] = r?.[position] ?? ocrResult.texts[index];
             });
             return merged;
-          })
-          .catch((err) => {
-            console.warn(`[PipelineOrchestrator] Translation branch failed; preserving original source texts so pipeline does not stop:`, err);
-            return ocrResult.texts;
           });
       };
 
@@ -498,10 +556,24 @@ export class PipelineOrchestrator {
         // External translation APIs (Google, Cloudflare, Custom API) operate over network I/O;
         // run translation concurrently with local colorization and inpainting to maximize throughput.
         console.log(`[PipelineOrchestrator] Running network translation concurrently with local vision pipeline (tier: ${inpaintTier}).`);
-        const translationPromise = executeTranslation();
+        // The rejection is captured into the result instead of surfacing while inpainting runs;
+        // an unhandled rejection there can terminate the worker before the error is rethrown.
+        // If translation fails before inpainting starts (e.g. dead API DNS), skip WebGPU inpainting.
+        let translationFailed = false;
+        const translationOutcome = executeTranslation().then(
+          (texts) => ({ ok: true as const, texts }),
+          (error: unknown) => {
+            translationFailed = true;
+            return { ok: false as const, error };
+          },
+        );
         baseImageForInpaint = await executeColorization();
-        cleanedImageBuffer = await executeInpainting(baseImageForInpaint);
-        translatedTexts = await translationPromise;
+        cleanedImageBuffer = translationFailed
+          ? baseImageForInpaint
+          : await executeInpainting(baseImageForInpaint);
+        const outcome = await translationOutcome;
+        if (!outcome.ok) throw outcome.error;
+        translatedTexts = outcome.texts;
       }
 
       if (await isPipelineAuditEnabled()) {
@@ -828,6 +900,8 @@ export class PipelineOrchestrator {
         renderFontPresetId: popupState?.renderFontPresetId || 'standard',
         renderFontBold,
         sourceLang,
+        // Only evidence worth keeping: `unknown` pages have no dominant script to record.
+        ...(detectedSourceLang !== 'unknown' ? { detectedSourceLang } : {}),
         targetLang,
       });
       
@@ -850,11 +924,12 @@ export class PipelineOrchestrator {
 
     } catch (error) {
       console.error(`[PipelineOrchestrator] Pipeline failed for job ${jobId}:`, error);
-      await db.translationJobs.update(jobId, { status: 'error' });
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      await db.translationJobs.update(jobId, { status: 'error', errorMessage });
       try {
         chrome.runtime.sendMessage({
           type: 'JOB_ERROR',
-          payload: { jobId, error: error instanceof Error ? error.message : String(error) }
+          payload: { jobId, error: errorMessage }
         }).catch(() => {});
       } catch {
         // Ignored if runtime is unavailable

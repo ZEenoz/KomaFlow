@@ -189,6 +189,32 @@ function normalizeBubbleMode(value: unknown): BubbleDetectionMode {
 }
 
 /**
+ * Compares two JSON-serializable values ignoring object property order and `undefined` fields.
+ *
+ * Chrome's `storage.local` returns object keys sorted alphabetically, whereas `normalizePopupState`
+ * builds objects in `DEFAULT_POPUP_STATE` insertion order. A raw `JSON.stringify` check therefore
+ * reported `changed = true` on every read and rewrote storage in a loop.
+ *
+ * @param a - First value to compare.
+ * @param b - Second value to compare.
+ * @returns True when both values serialize to the same JSON structure regardless of key order.
+ */
+function stableJsonEquals(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, index) => stableJsonEquals(item, b[index]));
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA).filter((key) => objA[key] !== undefined);
+  const keysB = Object.keys(objB).filter((key) => objB[key] !== undefined);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((key) => Object.prototype.hasOwnProperty.call(objB, key) && stableJsonEquals(objA[key], objB[key]));
+}
+
+/**
  * Removes translation engines that are no longer supported from stored popup settings
  * and normalizes render font presets and history retention to allowlisted values.
  *
@@ -298,7 +324,7 @@ export function normalizePopupState(popupState: Partial<PopupState> | undefined)
     fallbackChain,
     presets,
   };
-  const changed = JSON.stringify(state) !== JSON.stringify(popupState ?? {});
+  const changed = !stableJsonEquals(state, popupState ?? {});
 
   return { state, changed };
 }
@@ -515,17 +541,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
 
         console.log(`[Background] Received BATCH_QUEUE_TRANSLATIONS for ${urls.length} images.`);
-        // The panel sends the language it is displaying: a popup storage write can still be in flight
-        // when Translate is pressed right after changing Target, and the stored state would win that
-        // race. `force` comes from the panel's Retranslate action and skips stored-page restore.
+        // The panel sends the language pair it is displaying: a popup storage write can still be in
+        // flight when Translate is pressed right after changing a language, and the stored state
+        // would win that race. `force` comes from the panel's Retranslate action and skips
+        // stored-page restore.
         const requestedTargetLang: string | undefined =
           message.payload?.targetLang ?? popupState?.targetLang;
+        const requestedSourceLang: string | undefined =
+          message.payload?.sourceLang ?? popupState?.sourceLang;
         const force = message.payload?.force === true;
         const { queuedCount, rejectedUrls, restoredUrls, capacity } = await queueBatchTranslations(
           urls,
           targetTabId,
           requestedTargetLang,
-          force
+          force,
+          requestedSourceLang
         );
         console.log(
           `[Background] Batch queued ${queuedCount}/${urls.length} pages to ${requestedTargetLang ?? 'unknown'}${force ? ' (forced retranslate)' : ''}.`
@@ -544,6 +574,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           capacity,
           total: urls.length,
           targetLang: requestedTargetLang,
+          sourceLang: requestedSourceLang,
         });
       }).catch((err) => {
         sendResponse({ status: 'error', error: err instanceof Error ? err.message : String(err) });
@@ -775,8 +806,9 @@ export async function resetOrphanedInFlightJobs(): Promise<void> {
       console.warn(
         `[Background] Failing orphaned in-flight job ${job.id} (was '${job.status}') from previous session.`
       );
-      await db.translationJobs.update(job.id!, { status: 'error' });
-      notifyTabJobFailed(job, 'Translation was interrupted because the extension restarted.');
+      const errorMessage = 'Translation was interrupted because the extension restarted.';
+      await db.translationJobs.update(job.id!, { status: 'error', errorMessage });
+      notifyTabJobFailed(job, errorMessage);
     }
   } catch (err) {
     console.error('[Background] Failed to reset orphaned in-flight jobs:', err);
@@ -1130,13 +1162,16 @@ async function readPopupState(): Promise<PopupState | undefined> {
  * @param {boolean} [isBatch=false] - Whether this is a batch queue from the chapter scanner.
  * @param {string} [targetLang] - Language the requester is translating into; wins over the stored
  *   popup state so the job row matches the language the user saw in the panel that queued it.
+ * @param {string} [sourceLang] - Source language frozen with the job; wins over the stored popup
+ *   state so a later popup change cannot reroute an already queued page.
  * @returns {Promise<QueueAdmission>} Whether the URL was inserted, already in flight, or refused.
  */
 export async function queueTranslation(
   srcUrl: string,
   tabId?: number,
   isBatch = false,
-  targetLang?: string
+  targetLang?: string,
+  sourceLang?: string
 ): Promise<QueueAdmission> {
   // Guard against duplicate queueing if a job for this URL is currently in flight.
   // Only actively-running jobs may be treated as stale, and only after the same
@@ -1185,6 +1220,8 @@ export async function queueTranslation(
     // Recorded so a reloaded page can be restored from its stored baked page instead of paying
     // for the same translation twice in the wrong language.
     targetLang: targetLang ?? popupState?.targetLang,
+    // Frozen with the target so a popup change made while this page waits cannot reroute it.
+    sourceLang: sourceLang ?? popupState?.sourceLang,
   });
   
   // Kick off the queue processor
@@ -1206,6 +1243,7 @@ export async function queueTranslation(
  *   another language are re-translated instead of restored.
  * @param {boolean} [force=false] - Ignore stored pages and translate every URL again, which is what
  *   the panel's Retranslate action needs when the artwork on screen is a previous run's output.
+ * @param {string} [sourceLang] - Source language frozen alongside the target for every queued URL.
  * @returns {Promise<{ queuedCount: number; rejectedUrls: string[]; restoredUrls: string[]; capacity: number }>}
  *   How many URLs are now in the queue (duplicates already waiting count as admitted), the URLs the
  *   capacity guard refused, the URLs served from an already stored translation, and the batch
@@ -1215,7 +1253,8 @@ export async function queueBatchTranslations(
   urls: string[],
   tabId?: number,
   targetLang?: string,
-  force = false
+  force = false,
+  sourceLang?: string
 ): Promise<{ queuedCount: number; rejectedUrls: string[]; restoredUrls: string[]; capacity: number }> {
   let queuedCount = 0;
   const rejectedUrls: string[] = [];
@@ -1229,7 +1268,7 @@ export async function queueBatchTranslations(
     }
     let admission: QueueAdmission;
     try {
-      admission = await queueTranslation(url, tabId, true, targetLang);
+      admission = await queueTranslation(url, tabId, true, targetLang, sourceLang);
     } catch (err) {
       console.warn(`[Background] Failed to queue batch image ${url}:`, err);
       rejectedUrls.push(url);
@@ -1280,6 +1319,7 @@ async function queueCapturedTranslation(requestId: string, dataUrl: string, tabI
     srcUrl,
     tabId,
     targetLang: popupState?.targetLang,
+    sourceLang: popupState?.sourceLang,
   })) as number;
 
   await db.images.add({
@@ -1350,8 +1390,9 @@ export async function reclaimStaleJobs(): Promise<void> {
         `[Background] Reclaiming stale job ${job.id} (status '${job.status}', last touched ` +
         `${Math.round((Date.now() - job.timestamp) / 1000)}s ago). Its owner is gone; freeing the slot.`
       );
-      await db.translationJobs.update(job.id!, { status: 'error' });
-      notifyTabJobFailed(job, 'Translation was interrupted because the processing context was lost.');
+      const errorMessage = 'Translation was interrupted because the processing context was lost.';
+      await db.translationJobs.update(job.id!, { status: 'error', errorMessage });
+      notifyTabJobFailed(job, errorMessage);
     }
   } catch (err) {
     // Never let queue maintenance block actual work.
@@ -1613,10 +1654,10 @@ async function fetchImageWithReferer(url: string, pageUrl?: string): Promise<Res
 /**
  * Resolves the language pair a queued job has to translate into.
  *
- * The job row records the target language at queue time, so a page never follows a popup setting
- * the user changed after pressing Translate. Source language is not stored per job, so it comes
- * from the live popup state; fields stay `undefined` when unknown so the pipeline can fall back
- * instead of silently translating into English.
+ * The job row records the language pair at queue time, so a page never follows a popup setting the
+ * user changed after pressing Translate. Fields stay `undefined` when unknown so the pipeline can
+ * fall back instead of silently translating into English; a row written before the source language
+ * was recorded still falls back to the live popup state.
  *
  * @param {number} jobId - Identifier of the queued translation job.
  * @returns {Promise<{ sourceLang?: string; targetLang?: string }>} Resolved pair, omitting unknowns.
@@ -1625,7 +1666,7 @@ async function resolveJobLanguages(jobId: number): Promise<{ sourceLang?: string
   const job = await db.translationJobs.get(jobId).catch(() => undefined);
   const popupState = await readPopupState().catch(() => undefined);
   return {
-    sourceLang: popupState?.sourceLang,
+    sourceLang: job?.sourceLang ?? popupState?.sourceLang,
     targetLang: job?.targetLang ?? popupState?.targetLang,
   };
 }
@@ -1752,7 +1793,7 @@ async function processImageTranslation(jobId: number, srcUrl: string, tabId?: nu
     }
 
     console.error(`[Background] Failed to process image for job ${jobId}:`, error);
-    await db.translationJobs.update(jobId, { status: 'error' });
+    await db.translationJobs.update(jobId, { status: 'error', errorMessage: errorStr });
 
     // Notify tab immediately so the user interface spinner unfreezes without delay
     if (tabId) {
@@ -1792,8 +1833,9 @@ async function processImageTranslation(jobId: number, srcUrl: string, tabId?: nu
       }
     }
 
-    // Trigger queue again so the next queued image can be processed immediately
+    // Trigger queue again so the next queued image can be processed immediately.
+    // Failure is already logged, persisted to IndexedDB, and delivered to the tab above;
+    // rethrowing here only emits a duplicate "Unhandled error processing job" log.
     processQueue();
-    throw error;
   }
 }

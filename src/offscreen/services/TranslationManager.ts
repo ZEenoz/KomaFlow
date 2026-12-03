@@ -1,7 +1,7 @@
 import type { ITranslationEngine, TranslationOptions } from '../engines/translation/BaseEngine';
 import { getEnabledGlossary } from '../../shared/glossary';
 import { normalizeSourceCasingForMt, normalizeTargetCasing } from '../../shared/utils/casingNormalization';
-import { hasNativeScriptForLang, isSourceScriptEcho, isUntranslatedEcho } from '../../shared/utils/textCleaning';
+import { hasNativeScriptForLang, isSourceScriptEcho, isUntranslatedEcho, lacksTargetScript } from '../../shared/utils/textCleaning';
 import { isDeterministicPassthrough } from '../../shared/translation/tokenEstimation';
 import { WebLLMEngine } from '../engines/translation/WebLLMEngine';
 import { findAlreadyTargetLines } from '../engines/translation/targetLanguageOracle';
@@ -26,7 +26,8 @@ type EngineLease = {
  * script the source language does not use (Latin debris on a Japanese page) are not evidence of
  * failure - they never needed translating - so they are ignored when making the call. Punctuation
  * and symbol blocks are ignored for the same reason: they are resolved as source passthroughs
- * before dispatch, so no model was ever asked about them.
+ * before dispatch, so no model was ever asked about them. A Latin source answered in English under
+ * a non-Latin target is also unchanged in the way that matters: the target script never appeared.
  *
  * @param texts - Lines handed to the engine.
  * @param results - Lines the engine returned, index-aligned with `texts`.
@@ -55,7 +56,11 @@ export function returnedPageUntranslated(
 
     translatable += 1;
     const answer = results[index] ?? '';
-    if (isUntranslatedEcho(text, answer, targetLang) || isSourceScriptEcho(text, answer, targetLang)) unchanged += 1;
+    if (
+      isUntranslatedEcho(text, answer, targetLang) ||
+      isSourceScriptEcho(text, answer, targetLang) ||
+      lacksTargetScript(text, answer, targetLang)
+    ) unchanged += 1;
   }
 
   return translatable > 0 && unchanged === translatable;
@@ -123,9 +128,12 @@ export class TranslationManager {
     console.log('[TranslationManager] Starting translation process...');
 
     const popupState = providedPopupState ?? await new Promise<PopupState | undefined>((resolve) => {
-      chrome.runtime.sendMessage({ type: 'GET_POPUP_STATE' }, (response) => {
-        resolve(response as PopupState | undefined);
-      });
+      chrome.runtime.sendMessage(
+        { type: 'GET_POPUP_STATE', target: 'background', source: 'offscreen', request: true },
+        (response) => {
+          resolve(response as PopupState | undefined);
+        }
+      );
     });
 
     if (!popupState) {

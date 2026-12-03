@@ -384,4 +384,18 @@ describe('CustomApiEngine', () => {
       expect(JSON.parse(call[1]?.body as string).response_format.type).toBe('json_schema');
     }
   });
+
+  it('names the unreachable host and model when a network fetch fails', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'));
+    const engine = await createEngine({
+      ...openAiConfig,
+      provider: 'openai-compatible',
+      baseUrl: 'https://dead-tunnel.trycloudflare.com/v1',
+      modelName: 'gemma-4-26B',
+    });
+
+    await expect(engine.translate(['hello'], 'en', 'th')).rejects.toThrow(
+      'Cannot reach Custom API (dead-tunnel.trycloudflare.com, gemma-4-26B): Failed to fetch'
+    );
+  });
 });

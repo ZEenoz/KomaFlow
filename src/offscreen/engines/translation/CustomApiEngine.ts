@@ -198,7 +198,9 @@ export class CustomApiEngine extends BaseLlmTranslationEngine {
         return await this.requestProvider(prompt, messages, schema, controller.signal, maxTokens);
       } catch (error) {
         lastError = error;
-        if (attempt === MAX_ATTEMPTS || !this.isTransientFailure(error)) throw error;
+        if (attempt === MAX_ATTEMPTS || !this.isTransientFailure(error)) {
+          throw this.describeNetworkFailure(error);
+        }
         console.warn(`[CustomApiEngine] Transient failure on attempt ${attempt}; retrying...`);
       } finally {
         clearTimeout(timeout);
@@ -399,6 +401,30 @@ export class CustomApiEngine extends BaseLlmTranslationEngine {
    */
   private buildEmptySchema(): Record<string, unknown> {
     return { type: 'object', properties: {}, required: [], additionalProperties: false };
+  }
+
+  /**
+   * Adds endpoint host and model context to bare browser network errors (`Failed to fetch`)
+   * so users immediately see which Custom API URL is unreachable.
+   *
+   * @param error - Error caught from the provider request.
+   * @returns Enriched Error for network failures, or the original error untouched.
+   */
+  private describeNetworkFailure(error: unknown): unknown {
+    if (!(error instanceof TypeError)) return error;
+    const message = error.message || 'Network request failed';
+    if (!/failed to fetch|networkerror|load failed/i.test(message)) return error;
+    let host: string = this.config.provider;
+    if (this.config.provider === 'openai') {
+      host = 'api.openai.com';
+    } else if (this.config.baseUrl?.trim()) {
+      try {
+        host = new URL(this.config.baseUrl.trim()).hostname;
+      } catch {
+        host = this.config.baseUrl.trim();
+      }
+    }
+    return new Error(`Cannot reach Custom API (${host}, ${this.config.modelName}): ${message}`);
   }
 
   /**

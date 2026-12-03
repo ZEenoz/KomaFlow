@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { KANA_SHARE_FOR_JAPANESE, resolvePageSourceLanguage } from './sourceLanguageHint';
+import {
+  KANA_SHARE_FOR_JAPANESE,
+  MIN_CJK_SHARE_FOR_PAGE_RESOLUTION,
+  detectDominantPageScript,
+  resolvePageSourceLanguage,
+} from './sourceLanguageHint';
 
 /**
  * Builds a string of `count` repetitions of one character.
@@ -47,8 +52,26 @@ describe('resolvePageSourceLanguage', () => {
     expect(resolvePageSourceLanguage(['Chapter 12', 'OK', 'BAM!!'])).toEqual({ langId: null, evidence: 'abstained' });
   });
 
+  it('abstains when a mostly English page carries one or two stray Han characters', () => {
+    // A 100-letter Latin page with one or two OCR Han glyphs is still an English page. Any Han used
+    // to resolve it to `zh`, which told the translator the wrong source language.
+    const english = repeat('a', 100);
+    expect(resolvePageSourceLanguage([english, '中'])).toEqual({ langId: null, evidence: 'abstained' });
+    expect(resolvePageSourceLanguage([english, '中文'])).toEqual({ langId: null, evidence: 'abstained' });
+  });
+
+  it('resolves a CJK page at the share floor and abstains just below it', () => {
+    expect(MIN_CJK_SHARE_FOR_PAGE_RESOLUTION).toBe(0.15);
+    expect(resolvePageSourceLanguage([repeat('中', 15) + repeat('a', 85)]).langId).toBe('zh');
+    expect(resolvePageSourceLanguage([repeat('中', 14) + repeat('a', 86)]).langId).toBeNull();
+  });
+
   it('abstains on an empty page', () => {
     expect(resolvePageSourceLanguage([])).toEqual({ langId: null, evidence: 'abstained' });
+  });
+
+  it('abstains on punctuation-only input such as a katakana middle dot', () => {
+    expect(resolvePageSourceLanguage(['・'])).toEqual({ langId: null, evidence: 'abstained' });
   });
 
   it('inherits page evidence for a one-word bubble', () => {
@@ -90,5 +113,86 @@ describe('resolvePageSourceLanguage', () => {
         expect(resolvePageSourceLanguage(page).langId, `${fixture}: ${page[0]}`).toBe(expected);
       }
     }
+  });
+});
+
+describe('detectDominantPageScript', () => {
+  it('detects a Latin/English page', () => {
+    expect(detectDominantPageScript(['Hello there, how are you today?', 'Chapter 12'])).toEqual({
+      script: 'latin',
+      langId: null,
+      label: 'Latin',
+    });
+  });
+
+  it('keeps a mostly English page Latin despite stray Han characters', () => {
+    expect(detectDominantPageScript([repeat('a', 100), '中'])).toEqual({
+      script: 'latin',
+      langId: null,
+      label: 'Latin',
+    });
+  });
+
+  it('keeps an 85% Latin page Latin when 15% of its letters are Han', () => {
+    expect(detectDominantPageScript([repeat('a', 85) + repeat('中', 15)])).toEqual({
+      script: 'latin',
+      langId: null,
+      label: 'Latin',
+    });
+  });
+
+  it('detects Thai', () => {
+    expect(detectDominantPageScript(['สวัสดีครับ ยินดีที่ได้รู้จัก'])).toEqual({
+      script: 'th',
+      langId: 'th',
+      label: 'Thai',
+    });
+  });
+
+  it('detects Japanese', () => {
+    expect(detectDominantPageScript(['お前、何してるんだ？', '東京本部', '報告書を承認'])).toEqual({
+      script: 'ja',
+      langId: 'ja',
+      label: 'Japanese',
+    });
+  });
+
+  it('detects Korean', () => {
+    expect(detectDominantPageScript(['안녕', '뭐 하는 거야'])).toEqual({
+      script: 'ko',
+      langId: 'ko',
+      label: 'Korean',
+    });
+  });
+
+  it('detects Chinese', () => {
+    expect(detectDominantPageScript(['殷想題以限C的人啊', '不过从造成这种规模的破坏来看'])).toEqual({
+      script: 'zh',
+      langId: 'zh',
+      label: 'Chinese',
+    });
+  });
+
+  it('detects Cyrillic without guessing which Cyrillic language it is', () => {
+    expect(detectDominantPageScript(['Привет, как дела?'])).toEqual({
+      script: 'cyrillic',
+      langId: null,
+      label: 'Cyrillic',
+    });
+  });
+
+  it('detects Arabic without guessing which Arabic-script language it is', () => {
+    expect(detectDominantPageScript(['مرحبا كيف حالك'])).toEqual({
+      script: 'arabic',
+      langId: null,
+      label: 'Arabic',
+    });
+  });
+
+  it('returns unknown for empty, letterless, or unsupported pages', () => {
+    const unknown = { script: 'unknown', langId: null, label: 'Unknown' };
+    expect(detectDominantPageScript([])).toEqual(unknown);
+    expect(detectDominantPageScript(['1234', '……'])).toEqual(unknown);
+    expect(detectDominantPageScript(['नमस्ते'])).toEqual(unknown);
   });
 });

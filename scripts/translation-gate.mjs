@@ -173,7 +173,8 @@ function pipelineFingerprint() {
   for (const file of files) {
     hash.update(file);
     hash.update('\0');
-    hash.update(readFileSync(join(REPO_ROOT, file)));
+    // Normalize CRLF -> LF so Windows (`core.autocrlf=true`) and Linux CI compute identical hashes.
+    hash.update(readFileSync(join(REPO_ROOT, file), 'utf8').replace(/\r\n/g, '\n'));
     hash.update('\0');
   }
   return { sha256: hash.digest('hex'), files: files.length };

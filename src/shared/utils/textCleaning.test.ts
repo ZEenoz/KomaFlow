@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { sanitizeTypesetText, compactSpecialSymbols, isScanlatorWatermark, isThoughtBubbleTailOrnament, isStandaloneDigitOrOrnamentNoise, isStandaloneDigitOrParticleNoise, cleanStrayOcrArtifacts, isOnomatopoeiaOrShout, isNonLatinSource, hasNativeScriptForLang, stripTrailingWatermarkDebris, isStandaloneNoiseStroke, isComicLetteringFont, formatComicLetteringCasing, CJK_SCRIPT_REGEX, isUntranslatedEcho, isSourceScriptEcho } from './textCleaning';
+import { sanitizeTypesetText, compactSpecialSymbols, isScanlatorWatermark, isThoughtBubbleTailOrnament, isStandaloneDigitOrOrnamentNoise, isStandaloneDigitOrParticleNoise, cleanStrayOcrArtifacts, isOnomatopoeiaOrShout, isNonLatinSource, hasNativeScriptForLang, stripTrailingWatermarkDebris, isStandaloneNoiseStroke, isComicLetteringFont, formatComicLetteringCasing, CJK_SCRIPT_REGEX, isUntranslatedEcho, isSourceScriptEcho, lacksTargetScript, scriptFamilyOfLang } from './textCleaning';
 
 describe('textCleaning', () => {
   describe('isOnomatopoeiaOrShout (text_clean.rs:148 port)', () => {
@@ -324,5 +324,53 @@ describe('isSourceScriptEcho', () => {
 
   it('does not apply to a Latin source', () => {
     expect(isSourceScriptEcho('Second text', 'and the second', 'en')).toBe(false);
+  });
+});
+
+describe('scriptFamilyOfLang', () => {
+  it('maps language ids to their non-Latin writing system and leaves Latin or unknown ids null', () => {
+    expect(scriptFamilyOfLang('th')).toBe('thai');
+    expect(scriptFamilyOfLang('ru')).toBe('cyrillic');
+    expect(scriptFamilyOfLang('ar')).toBe('arabic');
+    expect(scriptFamilyOfLang('ja')).toBe('cjk');
+    expect(['chinese', 'japanese', 'korean'].map(scriptFamilyOfLang)).toEqual(['cjk', 'cjk', 'cjk']);
+    expect(scriptFamilyOfLang('en')).toBeNull();
+    expect(scriptFamilyOfLang('auto')).toBeNull();
+    expect(scriptFamilyOfLang(undefined)).toBeNull();
+  });
+});
+
+describe('lacksTargetScript', () => {
+  it('flags sentence-cased English returned for a Thai target', () => {
+    expect(lacksTargetScript('hello there, how are you', 'Hello there, how are you?', 'th')).toBe(true);
+    expect(lacksTargetScript('hello there, how are you', 'Hello there, how are you?', 'Thai')).toBe(true);
+  });
+
+  it('accepts a real Thai translation', () => {
+    expect(lacksTargetScript('hello there, how are you', 'สวัสดี คุณสบายดีไหม', 'th')).toBe(false);
+  });
+
+  it('exempts short acronyms and number-only answers', () => {
+    expect(lacksTargetScript('OK', 'OK', 'th')).toBe(false);
+    expect(lacksTargetScript('Status 200', '200', 'th')).toBe(false);
+    expect(lacksTargetScript('hello there', 'OK', 'th')).toBe(false);
+  });
+
+  it('does not apply to Latin or unknown targets', () => {
+    expect(lacksTargetScript('こんにちは', 'Hello there', 'en')).toBe(false);
+    expect(lacksTargetScript('こんにちは', 'Hello there', 'auto')).toBe(false);
+    expect(lacksTargetScript('こんにちは', 'Hello there', undefined)).toBe(false);
+  });
+
+  it('catches a missing Cyrillic or Arabic target script', () => {
+    expect(lacksTargetScript('hello there', 'Hello there', 'ru')).toBe(true);
+    expect(lacksTargetScript('hello there', 'Привет, как дела', 'ru')).toBe(false);
+    expect(lacksTargetScript('hello there', 'Hello there', 'ar')).toBe(true);
+    expect(lacksTargetScript('hello there', 'مرحبا كيف حالك', 'ar')).toBe(false);
+  });
+
+  it('catches a missing CJK target script', () => {
+    expect(lacksTargetScript('hello there', 'Hello there', 'ja')).toBe(true);
+    expect(lacksTargetScript('hello there', 'こんにちは、元気ですか', 'ja')).toBe(false);
   });
 });

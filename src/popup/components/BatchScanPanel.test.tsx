@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { act } from 'react';
 import BatchScanPanel from './BatchScanPanel';
 import { DEFAULT_POPUP_STATE } from '../../shared/types';
+import { db } from '../../db';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -15,11 +16,12 @@ const updateStateStub = () => {};
  * Renders the panel with the props the popup now passes in.
  *
  * @param targetLang - Target language the panel queues pages into.
+ * @param sourceLang - Source language the panel sends with the queue request.
  * @returns The panel element.
  */
-const renderPanel = (targetLang = 'en') => (
+const renderPanel = (targetLang = 'en', sourceLang = 'en') => (
   <BatchScanPanel
-    state={{ ...DEFAULT_POPUP_STATE, sourceLang: 'en', targetLang }}
+    state={{ ...DEFAULT_POPUP_STATE, sourceLang, targetLang }}
     updateState={updateStateStub}
   />
 );
@@ -103,11 +105,203 @@ describe('BatchScanPanel UI & Controls', () => {
         type: 'BATCH_QUEUE_TRANSLATIONS',
         payload: {
           urls: ['https://example.com/1.jpg', 'https://example.com/2.jpg'],
+          sourceLang: 'en',
           targetLang: 'en',
           force: false,
         },
       })
     );
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('sends the displayed source and target pair and reports it after queueing', async () => {
+    const pageUrl = 'https://example.com/pair.jpg';
+    const sendMessageMock = vi.fn().mockImplementation((tabIdOrMsg: any, maybeMsg?: any) => {
+      const msg = maybeMsg || tabIdOrMsg;
+      if (msg.type === 'SCAN_CHAPTER_PAGES') {
+        return Promise.resolve({
+          status: 'success',
+          pages: [{ id: '1', url: pageUrl, width: 800, height: 1200, top: 0, left: 0, isTranslated: false }],
+        });
+      }
+      if (msg.type === 'GET_QUEUE_STATUS') {
+        return Promise.resolve({ status: 'success', jobs: [] });
+      }
+      if (msg.type === 'BATCH_QUEUE_TRANSLATIONS') {
+        return Promise.resolve({
+          status: 'success',
+          queuedCount: 1,
+          sourceLang: msg.payload?.sourceLang,
+          targetLang: msg.payload?.targetLang,
+        });
+      }
+      return Promise.resolve({ status: 'success' });
+    });
+
+    (globalThis as any).chrome = {
+      tabs: {
+        query: vi.fn().mockResolvedValue([{ id: 101, url: 'https://mangadex.org/chapter/1' }]),
+        sendMessage: sendMessageMock,
+      },
+      runtime: {
+        sendMessage: sendMessageMock,
+      },
+    };
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(renderPanel('th', 'ja'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const translateBtn = container.querySelector('button.bg-\\[var\\(--color-accent-fill\\)\\]') as HTMLButtonElement;
+    await act(async () => {
+      translateBtn.click();
+    });
+
+    expect(sendMessageMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'BATCH_QUEUE_TRANSLATIONS',
+        payload: { urls: [pageUrl], sourceLang: 'ja', targetLang: 'th', force: false },
+      })
+    );
+    expect(container.textContent).toContain('Japanese → Thai');
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('surfaces a failed job reason in the banner and on the card', async () => {
+    const pageUrl = 'https://example.com/failed.jpg';
+    const sendMessageMock = vi.fn().mockImplementation((tabIdOrMsg: any, maybeMsg?: any) => {
+      const msg = maybeMsg || tabIdOrMsg;
+      if (msg.type === 'SCAN_CHAPTER_PAGES') {
+        return Promise.resolve({
+          status: 'success',
+          pages: [{ id: '1', url: pageUrl, width: 800, height: 1200, top: 0, left: 0, isTranslated: false }],
+        });
+      }
+      if (msg.type === 'GET_QUEUE_STATUS') {
+        return Promise.resolve({
+          status: 'success',
+          jobs: [{
+            id: 20,
+            srcUrl: pageUrl,
+            status: 'error',
+            sourceLang: 'en',
+            targetLang: 'th',
+            errorMessage: 'Failed to fetch',
+          }],
+        });
+      }
+      return Promise.resolve({ status: 'success' });
+    });
+
+    (globalThis as any).chrome = {
+      tabs: {
+        query: vi.fn().mockResolvedValue([{ id: 101, url: 'https://mangadex.org/chapter/1' }]),
+        sendMessage: sendMessageMock,
+      },
+      runtime: {
+        sendMessage: sendMessageMock,
+      },
+    };
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(renderPanel('th'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(container.textContent).toContain('Translation failed: Failed to fetch');
+    const [card] = galleryCardTexts(container);
+    expect(card).toContain('Retry');
+    expect(card).toContain('EN→TH');
+
+    const cardElement = container.querySelector('div.grid.grid-cols-2 > div') as HTMLElement;
+    expect(cardElement.getAttribute('title')).toContain('Failed to fetch');
+    const retryBadge = Array.from(cardElement.querySelectorAll('span')).find(
+      (span) => span.textContent === 'Retry'
+    );
+    expect(retryBadge?.getAttribute('title')).toBe('Failed to fetch');
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('renders compact language badges with detected-script tooltips', async () => {
+    const pairPage = 'https://example.com/pair-badge.jpg';
+    const targetOnlyPage = 'https://example.com/target-badge.jpg';
+    const sendMessageMock = vi.fn().mockImplementation((tabIdOrMsg: any, maybeMsg?: any) => {
+      const msg = maybeMsg || tabIdOrMsg;
+      if (msg.type === 'SCAN_CHAPTER_PAGES') {
+        return Promise.resolve({
+          status: 'success',
+          pages: [
+            { id: '1', url: pairPage, width: 800, height: 1200, top: 0, left: 0, isTranslated: false },
+            { id: '2', url: targetOnlyPage, width: 800, height: 1200, top: 1200, left: 0, isTranslated: false },
+          ],
+        });
+      }
+      if (msg.type === 'GET_QUEUE_STATUS') {
+        return Promise.resolve({
+          status: 'success',
+          jobs: [
+            {
+              id: 30,
+              srcUrl: pairPage,
+              status: 'processing',
+              sourceLang: 'en',
+              targetLang: 'th',
+              detectedSourceLang: 'latin',
+            },
+            { id: 31, srcUrl: targetOnlyPage, status: 'queued', targetLang: 'th' },
+          ],
+        });
+      }
+      return Promise.resolve({ status: 'success' });
+    });
+
+    (globalThis as any).chrome = {
+      tabs: {
+        query: vi.fn().mockResolvedValue([{ id: 101, url: 'https://mangadex.org/chapter/1' }]),
+        sendMessage: sendMessageMock,
+      },
+      runtime: {
+        sendMessage: sendMessageMock,
+      },
+    };
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(renderPanel('th'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const cards = galleryCardTexts(container);
+    expect(cards[0]).toContain('EN→TH');
+    expect(cards[1]).toContain('TH');
+
+    const titles = Array.from(container.querySelectorAll('span[title]')).map((span) => ({
+      text: span.textContent,
+      title: span.getAttribute('title'),
+    }));
+    expect(titles).toContainEqual({ text: 'EN→TH', title: 'Detected: Latin · Target: Thai' });
+    expect(titles).toContainEqual({ text: 'TH', title: 'Target: Thai' });
 
     await act(async () => {
       root.unmount();
@@ -813,6 +1007,7 @@ describe('BatchScanPanel UI & Controls', () => {
         type: 'BATCH_QUEUE_TRANSLATIONS',
         payload: {
           urls: ['https://example.com/1.jpg', 'https://example.com/2.jpg'],
+          sourceLang: 'en',
           targetLang: 'th',
           force: true,
         },
@@ -977,4 +1172,76 @@ describe('BatchScanPanel UI & Controls', () => {
     },
     15000
   );
+
+  it('keeps a history card on its own target language when a newer job shares its URL', async () => {
+    const pageUrl = 'https://example.com/shared-history.jpg';
+    const historyJobId = 700;
+    await db.translationJobs.add({
+      id: historyJobId,
+      timestamp: Date.now(),
+      status: 'completed',
+      srcUrl: pageUrl,
+      sourceLang: 'ja',
+      targetLang: 'en',
+    });
+
+    const sendMessageMock = vi.fn().mockImplementation((tabIdOrMsg: any, maybeMsg?: any) => {
+      const msg = maybeMsg || tabIdOrMsg;
+      if (msg.type === 'SCAN_CHAPTER_PAGES') {
+        return Promise.resolve({ status: 'success', pages: [] });
+      }
+      if (msg.type === 'GET_QUEUE_STATUS') {
+        return Promise.resolve({
+          status: 'success',
+          jobs: [{
+            id: historyJobId + 1,
+            srcUrl: pageUrl,
+            status: 'processing',
+            sourceLang: 'en',
+            targetLang: 'th',
+          }],
+        });
+      }
+      return Promise.resolve({ status: 'success' });
+    });
+
+    (globalThis as any).chrome = {
+      tabs: {
+        query: vi.fn().mockResolvedValue([{ id: 101, url: 'https://mangadex.org/chapter/1' }]),
+        sendMessage: sendMessageMock,
+      },
+      runtime: {
+        sendMessage: sendMessageMock,
+      },
+    };
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(renderPanel('th'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const historyTab = Array.from(container.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('History')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      historyTab.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const cards = galleryCardTexts(container);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toContain('JA→EN');
+    expect(cards[0]).not.toContain('EN→TH');
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    await db.translationJobs.clear();
+  });
 });

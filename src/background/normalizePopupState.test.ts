@@ -314,4 +314,25 @@ describe('normalizePopupState', () => {
     expect(result.state.activeEngineId).toBe(DEFAULT_POPUP_STATE.activeEngineId);
     expect(result.state.presets?.[0].activeEngineId).toBe('cloudflare-translate');
   });
+
+  it('does not report changed when stored keys arrive sorted alphabetically from chrome.storage.local', () => {
+    const sortKeys = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(sortKeys);
+      if (value && typeof value === 'object') {
+        return Object.fromEntries(
+          Object.keys(value as Record<string, unknown>)
+            .sort()
+            .map((key) => [key, sortKeys((value as Record<string, unknown>)[key])])
+        );
+      }
+      return value;
+    };
+
+    const normalized = normalizePopupState(DEFAULT_POPUP_STATE).state;
+    const chromeOrdered = sortKeys(normalized) as PopupState;
+
+    const rerun = normalizePopupState(chromeOrdered);
+    expect(rerun.changed).toBe(false);
+    expect(rerun.state).toEqual(normalized);
+  });
 });

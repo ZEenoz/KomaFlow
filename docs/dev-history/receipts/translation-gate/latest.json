@@ -1,22 +1,22 @@
 {
-  "recordedAt": "2026-11-21T00:16:04.718Z",
-  "commit": "9799df6208dc2542ea302209069ba3337869f52a",
+  "recordedAt": "2026-12-03T08:35:08.376Z",
+  "commit": "b01ed107baac09ce479be319e2645d221ba421b3",
   "dirty": true,
   "model": "Qwen3.5-0.8B-q4f16_1-MLC",
   "seed": null,
   "repeats": 2,
-  "label": "unlabelled",
-  "resultFile": "../../../../tmp/kites-matrix-prompt-untagged-clean.json",
-  "pipelineFingerprint": "518aa4a2a8e52a95cafbdcad82c383086df97e0eb73b6ce04a8586ee87d7719b",
+  "label": "gate",
+  "resultFile": "kites-matrix-gate.json",
+  "pipelineFingerprint": "02b556bd1e20896eeee48b0e342f02d5b6cc448b39835b39234f6885fd7ad42b",
   "pipelineFiles": 31,
   "combos": {
     "auto-en-ja": {
       "slots": 52,
-      "failed": 5
+      "failed": 4
     },
     "auto-en-zh": {
       "slots": 36,
-      "failed": 0
+      "failed": 2
     },
     "auto-en-zh-real": {
       "slots": 40,
@@ -24,11 +24,11 @@
     },
     "auto-vi-ja": {
       "slots": 52,
-      "failed": 2
+      "failed": 3
     },
     "auto-vi-zh": {
       "slots": 36,
-      "failed": 12
+      "failed": 13
     },
     "fr-en-fr": {
       "slots": 36,
@@ -48,7 +48,7 @@
     },
     "zh-en-zh": {
       "slots": 36,
-      "failed": 6
+      "failed": 2
     },
     "zh-ru-zh": {
       "slots": 36,

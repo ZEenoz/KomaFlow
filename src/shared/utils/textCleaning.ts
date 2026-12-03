@@ -224,8 +224,13 @@ export function isUntranslatedEcho(source: string, value: string, targetLangId?:
   return cjk / letters >= SOURCE_SCRIPT_SHARE_FOR_UNTRANSLATED;
 }
 
-/** Writing-system families a line can be written in, for source-script accounting. */
-type ScriptFamily = 'cjk' | 'cyrillic' | 'arabic' | 'thai' | 'devanagari' | 'hebrew' | 'greek';
+/**
+ * Writing-system families a line can be written in, for source-script accounting.
+ *
+ * Every family is non-Latin; Latin script is represented by `null` from
+ * {@link scriptFamilyOfLang}.
+ */
+export type ScriptFamily = 'cjk' | 'cyrillic' | 'arabic' | 'thai' | 'devanagari' | 'hebrew' | 'greek';
 
 /** Letter pattern per writing-system family. */
 const SCRIPT_FAMILY_PATTERNS: Record<ScriptFamily, RegExp> = {
@@ -244,11 +249,11 @@ const SCRIPT_FAMILY_PATTERNS: Record<ScriptFamily, RegExp> = {
  * @param lang - Language id such as `ru`, `uk` or `zh-CN`.
  * @returns The family, or null for Latin-script and unknown languages.
  */
-function scriptFamilyOfLang(lang?: string): ScriptFamily | null {
+export function scriptFamilyOfLang(lang?: string): ScriptFamily | null {
   if (!lang) return null;
   const t = lang.trim().toLowerCase();
   if (!t || t === 'auto') return null;
-  if (['zh', 'ja', 'ko'].some((prefix) => t.startsWith(prefix))) return 'cjk';
+  if (['zh', 'ja', 'ko', 'chinese', 'japanese', 'korean'].some((prefix) => t.startsWith(prefix))) return 'cjk';
   if (isCyrillicSource(t)) return 'cyrillic';
   if (['ar', 'fa', 'ur'].some((prefix) => t.startsWith(prefix))) return 'arabic';
   if (isThaiSource(t)) return 'thai';
@@ -256,6 +261,50 @@ function scriptFamilyOfLang(lang?: string): ScriptFamily | null {
   if (t.startsWith('he')) return 'hebrew';
   if (t.startsWith('el')) return 'greek';
   return null;
+}
+
+/** Any Unicode letter, used by the target-script gate's minimum-length guard. */
+const UNICODE_LETTER_RE = /\p{L}/gu;
+
+/**
+ * Counts Unicode letters in a line.
+ *
+ * @param text - Text to inspect.
+ * @returns Number of Unicode letters.
+ */
+function countUnicodeLetters(text: string): number {
+  return text.match(UNICODE_LETTER_RE)?.length ?? 0;
+}
+
+/**
+ * Minimum Unicode letters on each side before a missing-target-script answer is trustworthy.
+ *
+ * Short strings are acronyms, numbers, or sound effects: "OK" is a legitimate untranslated token
+ * for a Thai target, not evidence that the engine ignored the target language. Four letters is
+ * the same floor the target-language oracle uses for short bubbles.
+ */
+export const MIN_LETTERS_FOR_TARGET_SCRIPT_CHECK = 4;
+
+/**
+ * Whether a returned line lacks every letter of a declared non-Latin target's writing system.
+ *
+ * A small model asked to translate a Latin source into Thai can answer with sentence-cased
+ * English. The string is no longer a verbatim echo, and the echo gates only compare the source
+ * script, so the waterfall used to accept it. This is the target-side check: once both sides carry
+ * enough letters to judge, an answer with no letter from the target family cannot be a translation
+ * into that target.
+ *
+ * @param source - Source line handed to the engine.
+ * @param value - Line the engine returned.
+ * @param targetLangId - Declared target language; Latin and unknown targets never fail the check.
+ * @returns True when both sides are long enough and the answer has no target-script letters.
+ */
+export function lacksTargetScript(source: string, value: string, targetLangId?: string): boolean {
+  const targetFamily = scriptFamilyOfLang(targetLangId);
+  if (!targetFamily) return false;
+  if (countUnicodeLetters(source) < MIN_LETTERS_FOR_TARGET_SCRIPT_CHECK) return false;
+  if (countUnicodeLetters(value) < MIN_LETTERS_FOR_TARGET_SCRIPT_CHECK) return false;
+  return !SCRIPT_FAMILY_PATTERNS[targetFamily].test(value);
 }
 
 /**

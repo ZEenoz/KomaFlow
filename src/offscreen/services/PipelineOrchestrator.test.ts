@@ -112,11 +112,17 @@ vi.mock('./OcrManager', () => {
   };
 });
 
-vi.mock('./TranslationManager', () => ({
-  translationManager: {
-    processTranslation: vi.fn().mockResolvedValue(['Hello', 'World'])
-  }
-}));
+vi.mock('./TranslationManager', async () => {
+  const actual = await vi.importActual<typeof import('./TranslationManager')>('./TranslationManager');
+  return {
+    // The target-script guard is a pure predicate; keeping the real one makes the untranslated-page
+    // test exercise the production echo detection instead of a stub that can drift from it.
+    returnedPageUntranslated: actual.returnedPageUntranslated,
+    translationManager: {
+      processTranslation: vi.fn().mockResolvedValue(['Hello', 'World'])
+    }
+  };
+});
 
 vi.mock('./InpaintCacheManager', () => ({
   InpaintCacheManager: { isModelCached: vi.fn().mockResolvedValue(true) },
@@ -250,6 +256,9 @@ describe('PipelineOrchestrator', () => {
       callback({ activeInpaintId: 'simple', activeOcrId: 'v6-small', targetLang: 'en', activeEngineId: 'gg-translate' });
     });
     const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer').mockResolvedValue(new ArrayBuffer(8));
+    // The guard refuses a page with no Thai letters; this test is about where the pair comes from.
+    (pipelineOrchestrator.getTranslationManager().processTranslation as any) = vi.fn()
+      .mockResolvedValue(['สวัสดี', 'โลก']);
 
     await pipelineOrchestrator.runPipeline(100, undefined, { sourceLang: 'en', targetLang: 'th' });
 
@@ -932,5 +941,169 @@ describe('PipelineOrchestrator', () => {
     // Every block reports what the engine answered, so "empty" versus "echoed" is visible.
     expect(blocks[0]).toHaveProperty('translatedText');
     auditMock.isEnabled.mockReset();
+  });
+
+  it('fails the job instead of baking raw OCR text when the translation waterfall rejects', async () => {
+    const jobId = 2000;
+    ((db.images as any).first as any).mockResolvedValue({
+      id: 20, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+    });
+    ((db.translationJobs as any).get as any).mockResolvedValue({ jobId, status: 'processing' });
+    // A network engine keeps the translation concurrent with colorization/inpainting: the failure
+    // has to wait for that promise instead of surfacing as an unhandled rejection.
+    vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation((_message: any, callback: any) => {
+      callback?.({ activeInpaintId: 'none', activeColorId: 'none', activeEngineId: 'gg-translate', targetLang: 'en' });
+    });
+    (pipelineOrchestrator.getTranslationManager().processTranslation as any) = vi.fn()
+      .mockRejectedValue(new Error('Failed to fetch'));
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer').mockResolvedValue(new ArrayBuffer(8));
+
+    await expect(pipelineOrchestrator.runPipeline(jobId)).rejects.toThrow('Failed to fetch');
+
+    expect(db.translationJobs.update).toHaveBeenCalledWith(jobId, {
+      status: 'error',
+      errorMessage: 'Failed to fetch',
+    });
+    expect(db.translationJobs.update).not.toHaveBeenCalledWith(
+      jobId,
+      expect.objectContaining({ status: 'completed' })
+    );
+    // No page was saved, so raw source text can never reach the reader as a "translation".
+    expect(db.images.update).not.toHaveBeenCalled();
+    expect(chrome.runtime.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'JOB_ERROR',
+      payload: expect.objectContaining({ jobId, error: 'Failed to fetch' }),
+    }));
+
+    blobSpy.mockRestore();
+  });
+
+  it('refuses to cache an untranslated English page as Thai', async () => {
+    const jobId = 2100;
+    ((db.images as any).first as any).mockResolvedValue({
+      id: 21, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+    });
+    ((db.translationJobs as any).get as any).mockResolvedValue({ jobId, status: 'processing' });
+    vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation((_message: any, callback: any) => {
+      callback?.({
+        activeInpaintId: 'none', activeColorId: 'none', bubbleMode: 'off',
+        activeOcrId: 'v6-small', sourceLang: 'en', targetLang: 'th',
+      });
+    });
+    withOwnership({
+      texts: ['Hello there, how are you?', 'I am fine, thank you.'],
+      boxes: [{ x: 10, y: 10, w: 100, h: 50 }, { x: 10, y: 70, w: 100, h: 50 }],
+      polygons: [
+        [{ x: 10, y: 10 }, { x: 110, y: 10 }, { x: 110, y: 60 }, { x: 10, y: 60 }],
+        [{ x: 10, y: 70 }, { x: 110, y: 70 }, { x: 110, y: 120 }, { x: 10, y: 120 }],
+      ],
+    });
+    const sourceLines = ['Hello there, how are you?', 'I am fine, thank you.'];
+    (pipelineOrchestrator.getTranslationManager().processTranslation as any) = vi.fn()
+      .mockResolvedValue(sourceLines);
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer').mockResolvedValue(new ArrayBuffer(8));
+
+    await expect(pipelineOrchestrator.runPipeline(jobId)).rejects.toThrow(
+      'Translation returned no th text; refusing to save untranslated page.'
+    );
+
+    expect(db.translationJobs.update).toHaveBeenCalledWith(jobId, {
+      status: 'error',
+      errorMessage: 'Translation returned no th text; refusing to save untranslated page.',
+    });
+    expect(db.translationJobs.update).not.toHaveBeenCalledWith(
+      jobId,
+      expect.objectContaining({ status: 'completed' })
+    );
+    expect(db.images.update).not.toHaveBeenCalled();
+
+    blobSpy.mockRestore();
+  });
+
+  it.each([
+    { label: 'an empty array', output: [] as string[] },
+    { label: 'empty strings', output: ['', ''] },
+  ])(
+    'rejects $label translation output instead of caching raw OCR text',
+    async ({ output: translationOutput }) => {
+      const jobId = 2150;
+      ((db.images as any).first as any).mockResolvedValue({
+        id: 21, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+      });
+      ((db.translationJobs as any).get as any).mockResolvedValue({ jobId, status: 'processing' });
+      vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation((_message: any, callback: any) => {
+        callback?.({
+          activeInpaintId: 'none', activeColorId: 'none', bubbleMode: 'off',
+          activeOcrId: 'v6-small', sourceLang: 'ja', targetLang: 'en',
+        });
+      });
+      (pipelineOrchestrator.getTranslationManager().processTranslation as any) = vi.fn()
+        .mockResolvedValue(translationOutput);
+      const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer').mockResolvedValue(new ArrayBuffer(8));
+
+      await expect(pipelineOrchestrator.runPipeline(jobId)).rejects.toThrow(
+        'Translation returned empty output; refusing to save untranslated page.'
+      );
+
+      expect(db.translationJobs.update).toHaveBeenCalledWith(jobId, {
+        status: 'error',
+        errorMessage: 'Translation returned empty output; refusing to save untranslated page.',
+      });
+      expect(db.translationJobs.update).not.toHaveBeenCalledWith(
+        jobId,
+        expect.objectContaining({ status: 'completed' })
+      );
+      expect(db.images.update).not.toHaveBeenCalled();
+
+      blobSpy.mockRestore();
+    }
+  );
+
+  it('records the dominant OCR script on a completed job', async () => {
+    const jobId = 2200;
+    ((db.images as any).first as any).mockResolvedValue({
+      id: 22, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+    });
+    ((db.translationJobs as any).get as any).mockResolvedValue({ jobId, status: 'processing' });
+    vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation((_message: any, callback: any) => {
+      callback?.({ activeInpaintId: 'none', activeColorId: 'none', bubbleMode: 'off', targetLang: 'en' });
+    });
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer').mockResolvedValue(new ArrayBuffer(8));
+
+    await pipelineOrchestrator.runPipeline(jobId);
+
+    expect(db.translationJobs.update).toHaveBeenCalledWith(jobId, expect.objectContaining({
+      status: 'completed',
+      detectedSourceLang: 'ja',
+    }));
+
+    blobSpy.mockRestore();
+  });
+
+  it('skips inpainting when a network translation already rejected before inpaint starts', async () => {
+    const jobId = 2300;
+    ((db.images as any).first as any).mockResolvedValue({
+      id: 23, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+    });
+    ((db.translationJobs as any).get as any).mockResolvedValue({ jobId, status: 'processing' });
+    vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation((_message: any, callback: any) => {
+      callback?.({ activeInpaintId: 'simple', activeColorId: 'manga-colorization-v2', activeEngineId: 'gg-translate', targetLang: 'th' });
+    });
+    vi.spyOn(pipelineOrchestrator as any, 'resolveInstalledColorTier').mockResolvedValue('manga-colorization-v2');
+    vi.spyOn(pipelineOrchestrator.getColorManager(), 'colorize').mockImplementation(
+      async (buf) => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return buf;
+      }
+    );
+    (pipelineOrchestrator.getTranslationManager().processTranslation as any) = vi.fn()
+      .mockRejectedValue(new Error('Cannot reach Custom API'));
+    const eraseSpy = vi.spyOn(pipelineOrchestrator.getInpaintManager(), 'eraseText');
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer').mockResolvedValue(new ArrayBuffer(8));
+
+    await expect(pipelineOrchestrator.runPipeline(jobId)).rejects.toThrow('Cannot reach Custom API');
+    expect(eraseSpy).not.toHaveBeenCalled();
+
+    blobSpy.mockRestore();
   });
 });

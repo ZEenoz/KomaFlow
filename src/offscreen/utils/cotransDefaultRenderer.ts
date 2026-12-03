@@ -117,6 +117,8 @@ export interface DefaultRenderResult {
  * @param measureCache - Optional per-page measurement cache shared across regions.
  * @param targetLang - Target language code, for hyphenation and wrap rules.
  * @param frame - Explicit inset layout frame. Omitted keeps quad-derived dimensions.
+ * @param isItalic - Whether to render text in italic style.
+ * @param minFontSize - Optional minimum font size override.
  * @returns Render info, or null if nothing was drawn.
  */
 export function renderRegionDefault(

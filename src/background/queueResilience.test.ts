@@ -340,6 +340,8 @@ describe('stale job reclamation', () => {
     await reclaimStaleJobs();
 
     expect((await db.translationJobs.get(staleProcessingId))?.status).toBe('error');
+    expect((await db.translationJobs.get(staleProcessingId))?.errorMessage)
+      .toBe('Translation was interrupted because the processing context was lost.');
     expect((await db.translationJobs.get(staleCaptureId))?.status).toBe('error');
     expect((await db.translationJobs.get(freshDownloadingId))?.status).toBe('downloading');
     expect((await db.translationJobs.get(staleCompletedId))?.status).toBe('completed');
@@ -381,6 +383,8 @@ describe('orphaned in-flight job reset', () => {
     await resetOrphanedInFlightJobs();
 
     expect((await db.translationJobs.get(downloadingId))?.status).toBe('error');
+    expect((await db.translationJobs.get(downloadingId))?.errorMessage)
+      .toBe('Translation was interrupted because the extension restarted.');
     expect((await db.translationJobs.get(processingId))?.status).toBe('error');
     expect((await db.translationJobs.get(queuedId))?.status).toBe('queued');
 
@@ -764,5 +768,48 @@ describe('stored translation reuse', () => {
 
     expect(result.queuedCount).toBe(1);
     expect(result.restoredUrls).toEqual([]);
+  });
+});
+
+describe('queued language freezing', () => {
+  it('persists the requested source language at queue time and forwards it to PROCESS_JOB', async () => {
+    offscreenState.sendMessageBehavior = 'pong';
+    const srcUrl = 'https://cdn.example.com/source-lang.webp';
+    // Keep one job active so the queued row can be inspected before the pipeline consumes it.
+    const blockerId = (await db.translationJobs.add({
+      timestamp: Date.now(),
+      status: 'processing',
+      srcUrl: 'https://cdn.example.com/busy.webp',
+      tabId: 1,
+    })) as number;
+
+    expect(await queueTranslation(srcUrl, 7, false, 'th', 'ja')).toBe('queued');
+
+    const queued = await db.translationJobs.where('srcUrl').equals(srcUrl).first();
+    expect(queued).toMatchObject({ sourceLang: 'ja', targetLang: 'th', status: 'queued' });
+
+    await db.images.add({
+      jobId: queued!.id!,
+      rawImageBlob: new NodeBlob(['image'], { type: 'image/png' }) as unknown as Blob,
+    });
+    await db.translationJobs.delete(blockerId);
+
+    // The wake-up that ran inside queueTranslation can still be unwinding; retry until it claims
+    // this job instead of assuming one processQueue call wins the race.
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      await processQueue();
+      if ((await db.translationJobs.get(queued!.id!))?.status !== 'queued') break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+
+    expect(await waitForJobTerminalStatus(queued!.id!)).toBe('completed');
+    expect(chrome.runtime.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'PROCESS_JOB',
+      payload: expect.objectContaining({
+        jobId: queued!.id,
+        sourceLang: 'ja',
+        targetLang: 'th',
+      }),
+    }), expect.any(Function));
   });
 });

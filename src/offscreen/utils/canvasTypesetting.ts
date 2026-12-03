@@ -262,6 +262,8 @@ function wrapText(
  * @param isWestern - Whether to wrap on words rather than characters.
  * @param fontFamily - Font family used for measurement and rendering.
  * @param isBold - Whether the measured face is bold.
+ * @param isItalic - Whether the measured face is italic.
+ * @param minFontSize - Optional minimum font size override.
  * @returns The chosen font size, the wrapped lines, and the line height.
  */
 export function calculateOptimalFontSize(
@@ -384,6 +386,7 @@ function bubbleLayoutFontTarget(block: TextBlockItem): number {
  * @param targetLang - Hyphenation language for the layout.
  * @param minFontSize - Optional user minimum override forwarded to the strategy.
  * @param frame - Explicit inset layout frame. Omitted keeps the legacy box dimensions.
+ * @param isItalic - Whether the layout is rendered italic.
  * @returns Fitted font size, or 0 for empty text, invalid dimensions, or no layout at all.
  *          A minimum-size overflow layout still returns its fitted size (donor best-effort).
  */
@@ -608,6 +611,8 @@ function sampleQuadBackground(ctx: OffscreenCanvasRenderingContext2D, quad: Poin
  * @param imageBounds - Page dimensions (defaults to the canvas size).
  * @param fontFamily - CSS font-family stack to render and measure with.
  * @param isBold - Whether to render with the bold face.
+ * @param isItalic - Whether to render with the italic face.
+ * @param minFontSize - Optional minimum font size override.
  * @returns Per-block render info aligned with `blocks` (null for skipped blocks).
  */
 export function renderTextBlocksBatch(
@@ -881,6 +886,8 @@ function renderTextBlocksDefault(
  * @param bounds - Page dimensions, used to keep blocks on-page during collision solving.
  * @param fontFamily - CSS font-family stack to render and measure with.
  * @param isBold - Whether to render with the bold face.
+ * @param isItalic - Whether to render with the italic face.
+ * @param minFontSize - Optional minimum font size override.
  * @returns Per-block render info aligned with `blocks` (null for skipped blocks).
  */
 function renderTextBlocksLegacy(
