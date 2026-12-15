@@ -86,7 +86,9 @@ describe('Studio OCR independent optional steps', () => {
       sourceLang: 'ja', pageWidth: 100, pageHeight: 80,
     }]);
     expect(mocks.processTranslation).toHaveBeenCalledWith(['こんにちは'], 'ja', 'vi', undefined, popupState);
-    expect(mocks.eraseText).toHaveBeenCalledWith(originalBuffer, rawPolygons, 'telea');
+    expect(mocks.eraseText).toHaveBeenCalledWith(
+      originalBuffer, rawPolygons, 'telea', undefined, undefined, { servers: [] },
+    );
     expect(response.inpaintedPatchBase64).toBe(CLEAN_PATCH);
   });
 
@@ -181,8 +183,11 @@ describe('Studio OCR independent optional steps', () => {
       expect(object.width).toBeCloseTo(50.2494, 4);
       expect(object.height).toBeCloseTo(35.3553, 4);
       expect(object.rotation).toBeCloseTo(-5.710593137499643, 10);
-    expect(mocks.eraseText).toHaveBeenCalledWith(originalBuffer, rawPolygons, 'telea');
-    expect(mocks.eraseText.mock.calls[0]).toHaveLength(3); // No diagnostic raw canvas mask.
+    expect(mocks.eraseText).toHaveBeenCalledWith(
+      originalBuffer, rawPolygons, 'telea', undefined, undefined, { servers: [] },
+    );
+    // No diagnostic raw canvas mask; the trailing arguments are remote wiring only.
+    expect(mocks.eraseText.mock.calls[0]).toHaveLength(6);
     expect(mocks.blobToBase64.mock.calls[0][0]).toBeInstanceOf(Blob);
     expect(await mocks.blobToBase64.mock.calls[0][0].arrayBuffer()).toEqual(cleanedBuffer);
   });
@@ -206,7 +211,9 @@ describe('Studio OCR independent optional steps', () => {
   it('recognizes pristine artwork but inpaints current edited raster at patch-local coordinates', async () => {
     await runStudioOcr({ ...payload, backgroundPatchBase64: EDITED_PATCH }, mocks.dependencies);
     expect(mocks.processImage.mock.calls[0][0]).toBe(originalBuffer);
-    expect(mocks.eraseText).toHaveBeenCalledWith(editedBuffer, rawPolygons, 'telea');
+    expect(mocks.eraseText).toHaveBeenCalledWith(
+      editedBuffer, rawPolygons, 'telea', undefined, undefined, { servers: [] },
+    );
     expect(fetchMock.mock.calls.map(call => call[0])).toEqual([ORIGINAL_PATCH, EDITED_PATCH]);
   });
 
@@ -228,7 +235,9 @@ describe('Studio OCR independent optional steps', () => {
     mocks.processImage.mockResolvedValue({ texts: ['hi'], boxes: [], polygons: [tiny] });
     const response = await runStudioOcr({ ...payload, translate: false }, mocks.dependencies);
     expect(response.textObjects[0]).toMatchObject({ x: 203, y: 304, width: 20, height: 20 });
-    expect(mocks.eraseText).toHaveBeenCalledWith(originalBuffer, [tiny], 'telea');
+    expect(mocks.eraseText).toHaveBeenCalledWith(
+      originalBuffer, [tiny], 'telea', undefined, undefined, { servers: [] },
+    );
   });
 
   it('retains parallel text/polygon alignment after excluding blank regions', async () => {
@@ -239,7 +248,9 @@ describe('Studio OCR independent optional steps', () => {
     mocks.processTranslation.mockResolvedValue(['translated']);
     const response = await runStudioOcr(payload, mocks.dependencies);
     expect(mocks.processTranslation.mock.calls[0][0]).toEqual(['keep']);
-    expect(mocks.eraseText).toHaveBeenCalledWith(originalBuffer, [secondPolygon], 'telea');
+    expect(mocks.eraseText).toHaveBeenCalledWith(
+      originalBuffer, [secondPolygon], 'telea', undefined, undefined, { servers: [] },
+    );
     const object = response.textObjects[0];
     expect(object).toMatchObject({ originalText: 'keep', text: 'translated' });
     expect(object.x).toBeCloseTo(232.3753, 4);

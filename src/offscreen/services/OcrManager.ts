@@ -1,6 +1,11 @@
 import type { IOcrEngine, OcrResult, PreparedPageLine } from '../engines/ocr/BaseOcrEngine';
 import { PaddleOcrEngine } from '../engines/ocr/PaddleOcrEngine';
+import { RemoteOcrEngine } from '../engines/ocr/RemoteOcrEngine';
 import { resolveOcrTier } from '../engines/ocr/ocrRegistry';
+import { isRemoteEngineId } from '../../shared/remoteServer';
+import type { RemoteEndpointConfig } from './RemoteServerClient';
+import type { RemotePageSession } from './RemotePageSession';
+import { requireRemoteEndpoint, type RemoteEngineContext } from './RemoteEngineContext';
 import { DEFAULT_OCR_TIER_ID } from '../../shared/ocrTiers';
 import type { Point2D } from '../../shared/utils/geometry';
 import { Quadrilateral, Graph, calculateBoundingBox, computeMinAreaRect, polygonArea, quadrilateralCanMergeRegion, splitTextRegion, calculateBoxTiltDegrees } from '../../shared/utils/geometry';
@@ -196,6 +201,8 @@ export class OcrManager {
 
   private activeTier: string | null = null;
   private activeEngine: IOcrEngine | null = null;
+  /** Page session the active remote engine is bound to, so a new job never reuses a stale one. */
+  private activeRemoteSession: RemotePageSession | null = null;
   private activeUsers = 0;
   private usersDrained: Promise<void> | null = null;
   private resolveUsersDrained: (() => void) | null = null;
@@ -252,22 +259,35 @@ export class OcrManager {
    *
    * @param tier - OCR model tier or registry alias.
    * @param onInitialization - Optional lifecycle progress callback.
+   * @param remoteContext - Server snapshots and page session used when `tier` is remote.
    * @returns Engine and idempotent release callback.
    */
   private async acquireEngine(
     tier: OcrTier,
     onInitialization?: InitializationLifecycleCallback,
+    remoteContext?: RemoteEngineContext,
   ): Promise<{ engine: IOcrEngine; release: () => void }> {
     return this.serializeLifecycle(async () => {
-      const canonicalTier = resolveOcrTier(tier);
+      const isRemote = isRemoteEngineId(tier);
+      const remoteEndpoint = isRemote ? requireRemoteEndpoint(remoteContext, 'ocr', tier) : null;
+      const engineKey = remoteEndpoint ? tier : resolveOcrTier(tier);
       let engine = this.activeEngine;
       const isCurrent =
         !engine ||
         typeof engine.isProviderCurrent !== 'function' ||
         (await engine.isProviderCurrent());
+      const requestedSession = remoteContext?.session ?? null;
+      const sessionChanged = remoteEndpoint
+        ? requestedSession !== this.activeRemoteSession
+        : this.activeRemoteSession !== null;
 
-      if (!engine || this.activeTier !== canonicalTier || !isCurrent) {
-        engine = await this.loadEngineInsideLifecycle(canonicalTier, onInitialization);
+      if (!engine || this.activeTier !== engineKey || sessionChanged || !isCurrent) {
+        engine = await this.loadEngineInsideLifecycle(
+          engineKey,
+          onInitialization,
+          remoteEndpoint,
+          remoteContext?.session,
+        );
       }
       this.activeUsers += 1;
       let released = false;
@@ -287,11 +307,15 @@ export class OcrManager {
    *
    * @param canonicalTier - Canonical OCR registry tier.
    * @param onInitialization - Optional callback notified around genuine cold initialization.
+   * @param remoteEndpoint - Resolved remote endpoint; when set, a remote adapter is created.
+   * @param session - Page session shared with the other remote vision stages.
    * @returns Initialized replacement engine.
    */
   private async loadEngineInsideLifecycle(
     canonicalTier: string,
     onInitialization?: InitializationLifecycleCallback,
+    remoteEndpoint?: RemoteEndpointConfig | null,
+    session?: RemotePageSession,
   ): Promise<IOcrEngine> {
     if (canonicalTier === 'none') throw new Error('[OcrManager] None OCR engine is not yet implemented.');
     await this.waitForUsersToDrain();
@@ -300,6 +324,16 @@ export class OcrManager {
       await this.activeEngine.destroy();
       this.activeEngine = null;
       this.activeTier = null;
+      this.activeRemoteSession = null;
+    }
+    if (remoteEndpoint) {
+      console.log(`[OcrManager] Instantiating remote OCR Engine: ${remoteEndpoint.serverName}/${remoteEndpoint.modelId}...`);
+      const engine = new RemoteOcrEngine(remoteEndpoint, session);
+      await engine.init();
+      this.activeTier = canonicalTier;
+      this.activeEngine = engine;
+      this.activeRemoteSession = session ?? null;
+      return engine;
     }
     console.log(`[OcrManager] Instantiating OCR Engine for tier: ${canonicalTier}...`);
     const engine = new PaddleOcrEngine(canonicalTier);
@@ -315,6 +349,7 @@ export class OcrManager {
     }
     this.activeTier = canonicalTier;
     this.activeEngine = engine;
+    this.activeRemoteSession = null;
     return engine;
   }
 
@@ -1356,6 +1391,7 @@ export class OcrManager {
    * pre-filter battery. All undefined = legacy behavior (no language/geometry filters).
    * @param onInitialization - Optional callback notified around genuine cold initialization.
    * @param options - Optional line-ownership policy; omitted keeps the single-bucket legacy merge.
+   * @param remoteContext - Optional Remote GPU wiring; required when `tier` is a remote reference.
    * @returns A promise that resolves to the standardized OCR result.
    */
   async processImage(
@@ -1364,10 +1400,11 @@ export class OcrManager {
     context?: { sourceLang?: string; pageWidth?: number; pageHeight?: number; sfxPolicy?: SfxPolicyId },
     onInitialization?: InitializationLifecycleCallback,
     options?: { partitionLines?: (lines: PreparedPageLine[]) => Promise<number[]> },
+    remoteContext?: RemoteEngineContext,
   ): Promise<OcrResult> {
-    const { engine, release } = await this.acquireEngine(tier, onInitialization);
+    const { engine, release } = await this.acquireEngine(tier, onInitialization, remoteContext);
     try {
-      const rawResult = await engine.recognize(imageBuffer);
+      const rawResult = await engine.recognize(imageBuffer, context?.sourceLang);
       return await this.mergeTextBlocks(rawResult, context, options);
     } finally {
       release();
@@ -1386,6 +1423,7 @@ export class OcrManager {
         await this.activeEngine.destroy();
         this.activeEngine = null;
         this.activeTier = null;
+        this.activeRemoteSession = null;
       }
     });
   }

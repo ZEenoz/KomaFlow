@@ -19,8 +19,26 @@ import { createRoot } from 'react-dom/client';
 import SettingsView from './SettingsView';
 import { DEFAULT_POPUP_STATE, type PopupState } from '../../shared/types';
 
+/**
+ * Clicks a sub-tab button in the Settings 4-tab bar by its visible label.
+ *
+ * @param container - Rendered SettingsView container.
+ * @param label - Sub-tab label.
+ * @returns Nothing.
+ */
+async function openSubTab(container: HTMLElement, label: string): Promise<void> {
+  const tablist = container.querySelector('[role="tablist"][aria-label="Settings categories"]');
+  const btn = Array.from(tablist?.querySelectorAll<HTMLButtonElement>('button[role="tab"]') ?? []).find(
+    (candidate) => candidate.textContent?.trim() === label,
+  );
+  expect(btn).toBeDefined();
+  await act(async () => {
+    btn?.click();
+  });
+}
+
 describe('SettingsView', () => {
-  it('renders Render Font after OCR and handles preset changes', async () => {
+  it('renders OCR under Pipeline and Render Font under Type sub-tab with preset selection', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -35,14 +53,13 @@ describe('SettingsView', () => {
       root.render(<SettingsView state={state} updateState={updateState} />);
     });
 
-    const headings = Array.from(container.querySelectorAll('h2'));
-    const ocrHeading = headings.find((heading) => heading.textContent === 'OCR Engine');
-    const renderFontHeading = headings.find((heading) => heading.textContent === 'Render Font');
-    expect(ocrHeading).toBeDefined();
-    expect(renderFontHeading).toBeDefined();
-    expect(ocrHeading && renderFontHeading
-      ? ocrHeading.compareDocumentPosition(renderFontHeading) & Node.DOCUMENT_POSITION_FOLLOWING
-      : 0).toBeTruthy();
+    const pipelineHeadings = Array.from(container.querySelectorAll('h2'));
+    expect(pipelineHeadings.some((heading) => heading.textContent === 'OCR Engine')).toBe(true);
+
+    await openSubTab(container, 'Type');
+
+    const typeHeadings = Array.from(container.querySelectorAll('h2'));
+    expect(typeHeadings.some((heading) => heading.textContent === 'Render Font')).toBe(true);
 
     const trigger = container.querySelector('button[aria-label="Render Font"]') as HTMLButtonElement | null;
     expect(trigger?.textContent).toContain('Standard');
@@ -52,16 +69,19 @@ describe('SettingsView', () => {
     });
 
     const fontButtons = Array.from(trigger?.parentElement?.querySelectorAll('button') ?? []);
-    const optionLabels = fontButtons.slice(1).map((button) => button.querySelector('span')?.textContent?.trim()).filter(Boolean);
-    // Presets are offered in one searchable list.
+    const optionLabels = fontButtons
+      .slice(1)
+      .map((button) => button.querySelector('span')?.textContent?.trim())
+      .filter(Boolean);
     for (const expected of ['Standard', 'Wild Words', 'Anime Ace', 'Comic Hand', 'Serif', 'Monospace']) {
       expect(optionLabels).toContain(expected);
     }
-    // Catalog fonts are offered for on-demand download alongside them.
     const downloadButtons = trigger?.parentElement?.querySelectorAll('button[aria-label^="Download"]') ?? [];
     expect(downloadButtons.length).toBeGreaterThanOrEqual(10);
 
-    const wildWordsOption = fontButtons.find((button) => button.querySelector('span')?.textContent?.trim() === 'Wild Words');
+    const wildWordsOption = fontButtons.find(
+      (button) => button.querySelector('span')?.textContent?.trim() === 'Wild Words',
+    );
     await act(async () => {
       wildWordsOption?.click();
     });
@@ -74,13 +94,12 @@ describe('SettingsView', () => {
     container.remove();
   });
 
-  it('renders Manual Selection Method regardless of isAuto and handles mode changes', async () => {
+  it('renders Manual Selection Method under Reading sub-tab regardless of isAuto and handles mode changes', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
     const updateState = vi.fn();
 
-    // Verify it renders even when isAuto is true
     const state: PopupState = {
       ...DEFAULT_POPUP_STATE,
       isAuto: true,
@@ -91,23 +110,21 @@ describe('SettingsView', () => {
       root.render(<SettingsView state={state} updateState={updateState} />);
     });
 
+    await openSubTab(container, 'Reading');
+
     const manualMethodHeader = Array.from(container.querySelectorAll('span')).find(
-      (span) => span.textContent === 'Manual Selection Method'
+      (span) => span.textContent === 'Manual Selection Method',
     );
     expect(manualMethodHeader).toBeDefined();
 
-    // Find the Hover and Persistent buttons
     const buttons = Array.from(container.querySelectorAll('button'));
     const hoverBtn = buttons.find((btn) => btn.textContent?.trim() === 'Hover');
     const persistentBtn = buttons.find((btn) => btn.textContent?.trim() === 'Persistent');
 
     expect(hoverBtn).toBeDefined();
     expect(persistentBtn).toBeDefined();
-
-    // Hover button should have active styles (bg-[var(--color-paper)])
     expect(hoverBtn?.className).toContain('bg-[var(--color-paper)]');
 
-    // Clicking Persistent triggers updateState
     await act(async () => {
       persistentBtn?.click();
     });
@@ -120,7 +137,7 @@ describe('SettingsView', () => {
     container.remove();
   });
 
-  it('renders integration action buttons with the edit icon using color-editorial', async () => {
+  it('renders integration action buttons across Reading and System sub-tabs with edit icon using color-editorial', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -130,23 +147,24 @@ describe('SettingsView', () => {
       root.render(<SettingsView state={DEFAULT_POPUP_STATE} updateState={updateState} />);
     });
 
-    const labels = [
-      'Manage Custom APIs',
-      'Configure Fallback Chain',
-      'Name Dictionary',
-      'Custom Prompt',
-      'Site Rules & Domains',
-    ];
-
-    for (const label of labels) {
+    await openSubTab(container, 'Reading');
+    for (const label of ['Name Dictionary', 'Custom Prompt', 'Site Rules & Domains']) {
       const labelSpan = Array.from(container.querySelectorAll('span')).find(
-        (span) => span.textContent?.trim() === label
+        (span) => span.textContent?.trim() === label,
       );
       expect(labelSpan).toBeDefined();
-      const button = labelSpan?.closest('button');
-      expect(button).toBeDefined();
+      const pencilSvg = labelSpan?.closest('button')?.querySelector('svg.lucide-pencil');
+      expect(pencilSvg).toBeDefined();
+      expect(pencilSvg?.classList.contains('text-[var(--color-editorial)]')).toBe(true);
+    }
 
-      const pencilSvg = button?.querySelector('svg.lucide-pencil');
+    await openSubTab(container, 'System');
+    for (const label of ['Manage Custom APIs', 'Configure Fallback Chain']) {
+      const labelSpan = Array.from(container.querySelectorAll('span')).find(
+        (span) => span.textContent?.trim() === label,
+      );
+      expect(labelSpan).toBeDefined();
+      const pencilSvg = labelSpan?.closest('button')?.querySelector('svg.lucide-pencil');
       expect(pencilSvg).toBeDefined();
       expect(pencilSvg?.classList.contains('text-[var(--color-editorial)]')).toBe(true);
     }

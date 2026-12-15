@@ -10,6 +10,7 @@ import type {
   PopupState,
 } from '../shared/types';
 import type { Point2D } from './engines/inpaint/BaseInpaintEngine';
+import type { InpaintTier } from './services/InpaintManager';
 import type { ColorEngineOptions } from './engines/color/BaseColorEngine';
 import { extractMaskPolygons } from './utils/maskPolygonExtractor';
 import { pipelineOrchestrator } from './services/PipelineOrchestrator';
@@ -27,6 +28,7 @@ import { colorRegistry } from './engines/color/colorRegistry';
 import { BUILTIN_COLOR_IDS, type ColorTierId } from '../shared/colorTiers';
 import { DEFAULT_OCR_TIER_ID } from '../shared/ocrTiers';
 import { isColorGpuAvailable } from '../shared/utils/hardwareUtils';
+import { isRemoteEngineId } from '../shared/remoteServer';
 import { ocrRegistry, resolveOcrTier } from './engines/ocr/ocrRegistry';
 import { bubbleRegistry } from './engines/bubble/bubbleRegistry';
 import { InpaintCacheManager } from './services/InpaintCacheManager';
@@ -690,22 +692,46 @@ async function handleStudioInpaint(payload: StudioInpaintPayload): Promise<{ inp
   const imageRes = await fetch(payload.imagePatchBase64);
   const imageBuf = await imageRes.arrayBuffer();
 
-  let inpaintTier: string = payload.engineId || '';
-  if (!inpaintTier) {
-    const popupState = await new Promise<any>((resolve) => {
-      chrome.runtime.sendMessage(
-        { type: 'GET_POPUP_STATE', target: 'background', source: 'offscreen', request: true },
-        (res) => resolve(res || {})
-      );
-    });
-    inpaintTier = popupState.activeInpaintId || 'lama-manga';
-  }
+  const popupState = await new Promise<PopupState>((resolve) => {
+    chrome.runtime.sendMessage(
+      { type: 'GET_POPUP_STATE', target: 'background', source: 'offscreen', request: true },
+      (res) => resolve((res as PopupState) || ({} as PopupState))
+    );
+  });
 
-  let maskPolygons: Point2D[][] = [];
+  const inpaintTier = (payload.engineId || popupState.activeInpaintId || 'lama-manga') as InpaintTier;
+  const remoteContext = { servers: popupState.remoteServers ?? [] };
+  const inpaintManager = pipelineOrchestrator.getInpaintManager();
+
+  let maskBlob: Blob | null = null;
   if (payload.maskPatchBase64) {
     try {
       const maskRes = await fetch(payload.maskPatchBase64);
-      const maskBlob = await maskRes.blob();
+      maskBlob = await maskRes.blob();
+    } catch (e) {
+      console.warn('[Offscreen] Failed to read the Studio brush mask:', e);
+    }
+  }
+
+  // A remote inpaint tier exposes the brush-mask endpoint, which retains stroke fidelity that
+  // polygon extraction would lose. InpaintManager checks the capability through a type guard.
+  if (maskBlob && isRemoteEngineId(inpaintTier)) {
+    const cleaned = await inpaintManager.eraseMaskPatch(
+      new Blob([imageBuf], { type: 'image/png' }),
+      maskBlob,
+      inpaintTier,
+      remoteContext,
+    );
+    if (cleaned) {
+      return {
+        inpaintedPatchBase64: await blobToBase64(new Blob([cleaned], { type: 'image/png' })),
+      };
+    }
+  }
+
+  let maskPolygons: Point2D[][] = [];
+  if (maskBlob) {
+    try {
       const maskBitmap = await createImageBitmap(maskBlob);
       const canvas = new OffscreenCanvas(maskBitmap.width, maskBitmap.height);
       const ctx = canvas.getContext('2d');
@@ -730,7 +756,14 @@ async function handleStudioInpaint(payload: StudioInpaintPayload): Promise<{ inp
     ]];
   }
 
-  const cleanedBuffer = await pipelineOrchestrator.getInpaintManager().eraseText(imageBuf, maskPolygons, inpaintTier as any);
+  const cleanedBuffer = await inpaintManager.eraseText(
+    imageBuf,
+    maskPolygons,
+    inpaintTier,
+    undefined,
+    undefined,
+    remoteContext,
+  );
   const cleanedBlob = new Blob([cleanedBuffer], { type: 'image/png' });
   const cleanedBase64 = await blobToBase64(cleanedBlob);
 

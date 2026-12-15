@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import type { UserAccountInfo } from '../../shared/types';
-import { LogOut, Sparkles, CheckCircle2 } from 'lucide-react';
+import { LogOut, CheckCircle2, Cloud } from 'lucide-react';
+
+const DAILY_CLOUD_QUOTA_LIMIT = 100;
 
 interface AccountCardProps {
   userAccount?: UserAccountInfo;
@@ -15,7 +17,6 @@ export const AccountCard: React.FC<AccountCardProps> = ({ userAccount, onAccount
   const onAccountChangeRef = React.useRef(onAccountChange);
   onAccountChangeRef.current = onAccountChange;
 
-  // Automatically refresh live quota from worker on mount when signed in
   React.useEffect(() => {
     if (userAccount?.signedIn && typeof chrome !== 'undefined' && chrome?.runtime?.sendMessage) {
       chrome.runtime.sendMessage({ type: 'REFRESH_CLOUD_QUOTA' }, (res) => {
@@ -24,7 +25,7 @@ export const AccountCard: React.FC<AccountCardProps> = ({ userAccount, onAccount
           onAccountChangeRef.current({
             ...latestAccount,
             quotaRemaining: res.quota.remaining,
-            quotaResetsAt: res.quota.resetsAt
+            quotaResetsAt: res.quota.resetsAt,
           });
         }
       });
@@ -60,64 +61,78 @@ export const AccountCard: React.FC<AccountCardProps> = ({ userAccount, onAccount
   };
 
   if (userAccount?.signedIn) {
-    const initials = (userAccount.name || userAccount.email || 'U')
-      .slice(0, 1)
-      .toUpperCase();
+    const initials = (userAccount.name || userAccount.email || 'U').slice(0, 1).toUpperCase();
+    const remaining = userAccount.quotaRemaining !== undefined
+      ? userAccount.quotaRemaining
+      : DAILY_CLOUD_QUOTA_LIMIT;
+    const quotaPercent = Math.max(0, Math.min(100, Math.round((remaining / DAILY_CLOUD_QUOTA_LIMIT) * 100)));
 
     return (
-      <div className="p-2.5 bg-[var(--color-vellum)] border border-[var(--color-dust)] rounded-md space-y-2">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wide uppercase text-[var(--color-muted)]">
-            <Sparkles className="w-3.5 h-3.5 text-[var(--color-editorial)]" />
+      <div className="flex flex-col gap-3 rounded-xl border border-[var(--color-dust)]/35 bg-[var(--color-vellum)] p-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--color-muted)]">
+            <Cloud size={15} strokeWidth={1.5} className="text-[var(--color-editorial)]" />
             <span>KomaFlow Cloud Pass</span>
           </div>
-          <span className="flex items-center gap-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded">
-            <CheckCircle2 className="w-3 h-3" />
+          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+            <CheckCircle2 size={12} strokeWidth={1.5} />
             Active
           </span>
         </div>
 
-        <div className="flex items-center gap-2.5 pt-0.5">
+        <div className="flex items-center gap-2.5">
           {userAccount.picture ? (
             <img
               src={userAccount.picture}
               alt="User"
-              className="w-8 h-8 rounded-full border border-[var(--color-dust)]/50 object-cover flex-shrink-0"
+              className="h-8 w-8 shrink-0 rounded-full border border-[var(--color-dust)]/40 object-cover"
               referrerPolicy="no-referrer"
             />
           ) : (
-            <div className="w-8 h-8 rounded-full bg-[var(--color-accent-fill)]/15 text-[var(--color-editorial)] font-bold text-xs flex items-center justify-center border border-[var(--color-editorial)]/30 flex-shrink-0">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--color-editorial)]/30 bg-[var(--color-accent-fill)]/15 text-xs font-semibold text-[var(--color-editorial)]">
               {initials}
             </div>
           )}
 
-          <div className="flex-1 min-w-0">
-            <div className="text-xs font-semibold text-[var(--color-ink)] truncate leading-tight">
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-xs font-medium text-[var(--color-ink)]">
               {userAccount.name || 'Google User'}
             </div>
-            <div className="text-[11px] text-[var(--color-muted)] truncate leading-tight mt-0.5">
+            <div className="truncate text-[11px] text-[var(--color-muted)]">
               {userAccount.email}
             </div>
           </div>
         </div>
 
-        <div className="pt-1 border-t border-[var(--color-dust)]/20 flex items-center justify-between">
-          <span className="text-[10px] text-[var(--color-muted)] font-medium">
-            {userAccount.quotaRemaining !== undefined ? userAccount.quotaRemaining : 100} / 100 translations left
-          </span>
-          <button
-            type="button"
-            onClick={handleSignOut}
-            disabled={isLoading}
-            className="flex items-center gap-1 text-[11px] font-medium text-[var(--color-muted)] hover:text-[var(--color-editorial)] transition-colors py-0.5 px-1.5 rounded hover:bg-[var(--color-paper)]"
-          >
-            <LogOut className="w-3 h-3" />
-            <span>{isLoading ? 'Signing out...' : 'Sign out'}</span>
-          </button>
+        <div className="flex flex-col gap-1.5 border-t border-[var(--color-dust)]/20 pt-2.5">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-mono tabular-nums text-[var(--color-muted)]">
+              {remaining} / {DAILY_CLOUD_QUOTA_LIMIT} translations left
+            </span>
+            <span className="font-mono font-medium tabular-nums text-[var(--color-editorial)]">
+              {quotaPercent}%
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--color-paper)]">
+            <div
+              className="h-full rounded-full bg-[var(--color-editorial)] transition-[width] duration-300"
+              style={{ width: `${quotaPercent}%` }}
+            />
+          </div>
         </div>
 
+        <button
+          type="button"
+          onClick={handleSignOut}
+          disabled={isLoading}
+          className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--color-dust)]/35 bg-[var(--color-paper)] text-xs font-medium text-[var(--color-muted)] transition-colors hover:border-[var(--color-editorial)]/60 hover:text-[var(--color-ink)] cursor-pointer disabled:opacity-50"
+        >
+          <LogOut size={14} strokeWidth={1.5} />
+          <span>{isLoading ? 'Signing out…' : 'Sign out'}</span>
+        </button>
+
         {error && (
-          <div className="text-[11px] text-red-500 bg-red-500/10 px-2 py-1 rounded">
+          <div className="rounded-lg bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-500">
             {error}
           </div>
         )}
@@ -126,24 +141,23 @@ export const AccountCard: React.FC<AccountCardProps> = ({ userAccount, onAccount
   }
 
   return (
-    <div className="p-2.5 bg-[var(--color-vellum)] border border-[var(--color-dust)] rounded-md space-y-2">
-      <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wide uppercase text-[var(--color-muted)]">
-        <Sparkles className="w-3.5 h-3.5 text-[var(--color-editorial)]" />
+    <div className="flex flex-col gap-3 rounded-xl border border-[var(--color-dust)]/35 bg-[var(--color-vellum)] p-3">
+      <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--color-ink)]">
+        <Cloud size={15} strokeWidth={1.5} className="text-[var(--color-editorial)]" />
         <span>Shared Translation Pool</span>
       </div>
 
-      <p className="text-[11px] text-[var(--color-muted)] leading-relaxed">
-        Sign in to unlock <strong className="text-[var(--color-ink)]">100 free cloud translations/day</strong> across Gemma, Mistral, and NVIDIA models.
+      <p className="text-xs leading-relaxed text-[var(--color-muted)]">
+        Sign in to use <span className="font-medium text-[var(--color-ink)]">100 free cloud translations/day</span> across Gemma, Mistral, and NVIDIA models.
       </p>
 
       <button
         type="button"
         onClick={handleSignIn}
         disabled={isLoading}
-        className="w-full bg-[var(--color-paper)] text-[var(--color-ink)] border border-[var(--color-dust)] hover:border-[var(--color-editorial)] transition-all font-medium py-1.5 px-3 rounded text-xs flex items-center justify-center gap-2 shadow-sm active:scale-[0.99] disabled:opacity-60"
+        className="flex h-9 w-full items-center justify-center gap-2 rounded-lg border border-[var(--color-dust)]/45 bg-[var(--color-paper)] px-3 text-xs font-medium text-[var(--color-ink)] transition-colors hover:border-[var(--color-editorial)]/70 cursor-pointer disabled:opacity-60"
       >
-        {/* Google G Multi-color SVG */}
-        <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24">
+        <svg className="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
           <path
             fill="#4285F4"
             d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
@@ -161,11 +175,11 @@ export const AccountCard: React.FC<AccountCardProps> = ({ userAccount, onAccount
             d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"
           />
         </svg>
-        <span>{isLoading ? 'Connecting Google...' : 'Sign in with Google'}</span>
+        <span>{isLoading ? 'Connecting Google…' : 'Sign in with Google'}</span>
       </button>
 
       {error && (
-        <div className="text-[11px] text-red-500 bg-red-500/10 px-2 py-1 rounded">
+        <div className="rounded-lg bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-500">
           {error}
         </div>
       )}

@@ -1,16 +1,16 @@
 import { StrictMode, useState, useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
-import '../index.css'; 
+import '../index.css';
 
 import EngineDropdown from './components/EngineDropdown';
-import SettingsView from './components/SettingsView';
+import SettingsView, { type SettingsSectionId } from './components/SettingsView';
 import BatchScanPanel from './components/BatchScanPanel';
 import HomeActiveStackCard from './components/HomeActiveStackCard';
 import HomePresetBar from './components/HomePresetBar';
 import HomeLivePulse from './components/HomeLivePulse';
 import HomeQuickActions from './components/HomeQuickActions';
 
-import { Settings, Home, Power, Globe, Layers, Sun, Moon } from 'lucide-react';
+import { Settings, Home, Power, Layers, Sun, Moon, ArrowUpRight } from 'lucide-react';
 
 import type { PopupState } from '../shared/types';
 import { DEFAULT_POPUP_STATE } from '../shared/types';
@@ -38,6 +38,7 @@ export function completePopupState(state?: Partial<PopupState>): PopupState {
 
 function PopupApp() {
   const [activeTab, setActiveTab] = useState<'home' | 'batch' | 'settings'>('home');
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('pipeline');
   const [isLoaded, setIsLoaded] = useState(false);
   const [state, setState] = useState<PopupState>(DEFAULT_POPUP_STATE);
   const [currentDomain, setCurrentDomain] = useState<string | null>(null);
@@ -62,15 +63,23 @@ function PopupApp() {
     ? isDomainDisabled(currentDomain, state.disabledDomains)
     : false;
 
+  /**
+   * Opens Settings directly to the requested rail category.
+   *
+   * @param section - Optional rail section to focus.
+   * @returns Nothing.
+   */
+  const openSettingsSection = (section?: SettingsSectionId): void => {
+    if (section) setSettingsSection(section);
+    setActiveTab('settings');
+  };
+
   const handleToggleCurrentDomain = () => {
     if (!currentDomain) return;
     const currentDisabled = state.disabledDomains || [];
-    let next: string[];
-    if (isCurrentDomainDisabled) {
-      next = currentDisabled.filter((d) => normalizeDomain(d) !== currentDomain);
-    } else {
-      next = [...currentDisabled, currentDomain];
-    }
+    const next = isCurrentDomainDisabled
+      ? currentDisabled.filter((d) => normalizeDomain(d) !== currentDomain)
+      : [...currentDisabled, currentDomain];
     updateState({ disabledDomains: next });
   };
 
@@ -94,7 +103,7 @@ function PopupApp() {
         chrome.storage.local.get(STORAGE_KEYS.WEBGPU_SUPPORTED, (data) => {
           if (!isMounted) return;
           if (data?.[STORAGE_KEYS.WEBGPU_SUPPORTED] === true) {
-            setState(prev => ({ ...prev, webgpuSupported: true }));
+            setState((prev) => ({ ...prev, webgpuSupported: true }));
             return;
           }
 
@@ -103,7 +112,7 @@ function PopupApp() {
             timedOut = true;
             if (isMounted) {
               console.warn('[Popup] WebGPU capability probe timed out after 3000ms. Defaulting to false in RAM.');
-              setState(prev => ({ ...prev, webgpuSupported: false }));
+              setState((prev) => ({ ...prev, webgpuSupported: false }));
             }
           }, 3000);
 
@@ -114,20 +123,19 @@ function PopupApp() {
               clearTimeout(timer);
               if (chrome.runtime.lastError || response?.status !== 'success') {
                 console.warn('[Popup] WebGPU support check failed:', chrome.runtime.lastError?.message || response?.error);
-                setState(prev => ({ ...prev, webgpuSupported: false }));
+                setState((prev) => ({ ...prev, webgpuSupported: false }));
                 return;
               }
-              setState(prev => ({ ...prev, webgpuSupported: response.supported === true }));
-            }
+              setState((prev) => ({ ...prev, webgpuSupported: response.supported === true }));
+            },
           );
         });
       }
     });
 
-    // Listen to changes in chrome.storage.local to reactively reflect quota/state updates
     const handleStorageChange = (
       changes: { [key: string]: chrome.storage.StorageChange },
-      areaName: string
+      areaName: string,
     ) => {
       if (areaName === 'local' && changes[STORAGE_KEYS.POPUP_STATE]?.newValue) {
         setState(completePopupState(changes[STORAGE_KEYS.POPUP_STATE].newValue as Partial<PopupState>));
@@ -146,7 +154,6 @@ function PopupApp() {
     };
   }, []);
 
-  // Apply dark mode to HTML and body tags
   useEffect(() => {
     if (state.isDark) {
       document.documentElement.classList.add('dark');
@@ -164,7 +171,7 @@ function PopupApp() {
    * @returns Nothing.
    */
   const updateState = (updates: Partial<PopupState>) => {
-    setState(prev => {
+    setState((prev) => {
       const newState = completePopupState({
         ...prev,
         ...updates,
@@ -194,123 +201,205 @@ function PopupApp() {
 
   if (!isLoaded) return null;
 
+  const isDisabledView = !state.isExtensionEnabled || isCurrentDomainDisabled;
+
   return (
-    <div className="w-full min-h-full flex flex-col bg-[var(--color-paper)] text-[var(--color-ink)] font-body relative">
-      
-      {/* Header */}
-      <div className="flex justify-between items-center mb-2.5 p-3.5 pb-0">
-        <h1 className="text-xl font-bold font-display tracking-tight text-[var(--color-editorial)] flex items-center gap-2">
-          KomaFlow
+    <div className="relative flex h-full w-full flex-col overflow-hidden bg-[var(--color-paper)] font-body text-[var(--color-ink)]">
+      {/* Sticky Top Header */}
+      <header className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--color-dust)]/25 px-4">
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            aria-hidden="true"
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-[var(--color-accent-fill)] text-[11px] font-semibold text-white"
+          >
+            K
+          </span>
+          <h1 className="truncate font-display text-[15px] font-semibold tracking-tight text-[var(--color-ink)]">
+            KomaFlow
+          </h1>
           {!state.isExtensionEnabled ? (
-            <span className="text-xs font-normal text-[var(--color-muted)] px-2 py-0.5 border border-[var(--color-dust)] rounded-full">OFF</span>
+            <span className="rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--color-muted)] bg-[var(--color-vellum)]">
+              Off
+            </span>
           ) : isCurrentDomainDisabled ? (
-            <span className="text-xs font-normal text-amber-500 px-2 py-0.5 border border-amber-500/40 rounded-full">PAUSED</span>
+            <span className="rounded px-1.5 py-0.5 text-[11px] font-medium text-amber-500 bg-amber-500/10">
+              Paused
+            </span>
           ) : null}
-        </h1>
-        <div className="flex gap-1.5 items-center">
-          <button 
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
             onClick={() => updateState({ isExtensionEnabled: !state.isExtensionEnabled })}
-            className={`p-1.5 rounded transition-colors hover:bg-[var(--color-vellum)] cursor-pointer`}
-            title={state.isExtensionEnabled ? "Disable KomaFlow" : "Enable KomaFlow"}
+            className="flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-[var(--color-vellum)] cursor-pointer"
+            title={state.isExtensionEnabled ? 'Disable KomaFlow' : 'Enable KomaFlow'}
+            aria-label={state.isExtensionEnabled ? 'Disable KomaFlow' : 'Enable KomaFlow'}
           >
-            <Power size={18} className={state.isExtensionEnabled ? "text-[var(--color-editorial)]" : "text-[var(--color-muted)]"} />
+            <Power
+              size={16}
+              strokeWidth={1.5}
+              className={state.isExtensionEnabled ? 'text-[var(--color-editorial)]' : 'text-[var(--color-muted)]'}
+            />
           </button>
-          <button 
+          <button
+            type="button"
             onClick={() => updateState({ isDark: !state.isDark })}
-            className="p-1.5 rounded transition-colors hover:bg-[var(--color-vellum)] cursor-pointer text-[var(--color-ink)]"
-            title={state.isDark ? "Switch to Light Mode" : "Switch to Dark Mode"}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--color-muted)] transition-colors hover:bg-[var(--color-vellum)] hover:text-[var(--color-ink)] cursor-pointer"
+            title={state.isDark ? 'Switch to light mode' : 'Switch to dark mode'}
+            aria-label={state.isDark ? 'Switch to light mode' : 'Switch to dark mode'}
           >
-            {state.isDark ? <Sun size={18} /> : <Moon size={18} />}
-          </button>
-          <div className="w-px h-5 bg-[var(--color-dust)] opacity-30 mx-0.5" />
-          <button 
-            onClick={() => setActiveTab('home')}
-            className={`p-1.5 rounded transition-colors cursor-pointer ${activeTab === 'home' ? 'bg-[var(--color-vellum)]' : 'hover:bg-[var(--color-vellum)]'}`}
-            title="Home"
-          >
-            <Home size={18} className="text-[var(--color-ink)]" />
-          </button>
-          <button 
-            onClick={() => setActiveTab('batch')}
-            className={`p-1.5 rounded transition-colors cursor-pointer ${activeTab === 'batch' ? 'bg-[var(--color-vellum)]' : 'hover:bg-[var(--color-vellum)]'}`}
-            title="Chapter Page Scanner & Batch Translate"
-          >
-            <Layers size={18} className="text-[var(--color-ink)]" />
-          </button>
-          <button 
-            onClick={() => setActiveTab('settings')}
-            className={`p-1.5 rounded transition-colors cursor-pointer ${activeTab === 'settings' ? 'bg-[var(--color-vellum)]' : 'hover:bg-[var(--color-vellum)]'}`}
-            title="Settings"
-          >
-            <Settings size={18} className="text-[var(--color-ink)]" />
+            {state.isDark ? <Sun size={16} strokeWidth={1.5} /> : <Moon size={16} strokeWidth={1.5} />}
           </button>
         </div>
-      </div>
+      </header>
 
-      {/* 1-Click Domain Status Pill */}
-      {currentDomain && state.isExtensionEnabled && (
-        <div className="mx-3.5 mb-2.5 px-2.5 py-1.5 rounded bg-[var(--color-vellum)] border border-[var(--color-dust)] border-opacity-30 flex items-center justify-between text-xs">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <Globe size={13} className={isCurrentDomainDisabled ? 'text-amber-500 shrink-0' : 'text-[var(--color-muted)] shrink-0'} />
-            <span className="font-mono text-[11px] truncate text-[var(--color-ink)]" title={currentDomain}>
+      {/* Recessed Domain Status Strip */}
+      {currentDomain && state.isExtensionEnabled ? (
+        <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-[var(--color-dust)]/20 bg-[var(--color-vellum)]/70 px-4">
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              aria-hidden="true"
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                isCurrentDomainDisabled ? 'bg-amber-500' : 'bg-emerald-500'
+              }`}
+            />
+            <span
+              className="truncate font-mono text-[11px] text-[var(--color-muted)]"
+              title={currentDomain}
+            >
               {currentDomain}
             </span>
           </div>
           <button
+            type="button"
             onClick={handleToggleCurrentDomain}
-            className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors cursor-pointer shrink-0 ${
+            className={`shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
               isCurrentDomainDisabled
-                ? 'bg-amber-500/10 border-amber-500/30 text-amber-500 hover:bg-amber-500/20'
-                : 'bg-[var(--color-paper)] border-[var(--color-dust)] border-opacity-40 text-[var(--color-muted)] hover:text-red-500 hover:border-red-400'
+                ? 'border-amber-500/35 bg-amber-500/10 text-amber-500 hover:bg-amber-500/20'
+                : 'border-[var(--color-dust)]/35 bg-[var(--color-paper)] text-[var(--color-muted)] hover:border-[var(--color-dust)] hover:text-[var(--color-ink)]'
             }`}
-            title={isCurrentDomainDisabled ? `Re-enable KomaFlow on ${currentDomain}` : `Disable KomaFlow on ${currentDomain}`}
+            title={isCurrentDomainDisabled ? `Resume KomaFlow on ${currentDomain}` : `Pause KomaFlow on ${currentDomain}`}
           >
-            {isCurrentDomainDisabled ? 'Disabled · Enable' : 'Disable on site'}
+            {isCurrentDomainDisabled ? 'Paused · Resume' : 'Pause site'}
           </button>
         </div>
-      )}
+      ) : null}
 
-      {/* Main Content Area (Dims when disabled). The Studio footer stays outside
+      {/* Main Content Area (Dims when disabled). The Studio action stays outside
           this wrapper: the editor is independent of the per-site content script,
           so disabling Kites must not lock the user out of it. */}
-      <div className={`flex-1 flex flex-col transition-opacity duration-300 ${(!state.isExtensionEnabled || isCurrentDomainDisabled) ? 'opacity-40 pointer-events-none grayscale' : ''}`}>
-        <div className="flex-1 flex flex-col px-3.5 pb-3.5">
-          {activeTab === 'home' ? (
-            <div className="flex flex-col gap-3">
-              <EngineDropdown state={state} updateState={updateState} />
-              <HomeActiveStackCard
-                state={state}
-                updateState={updateState}
-                onOpenSettings={() => setActiveTab('settings')}
-              />
-              <HomePresetBar
-                state={state}
-                updateState={updateState}
-                onOpenSettings={() => setActiveTab('settings')}
-              />
-              <HomeLivePulse onOpenBatch={() => setActiveTab('batch')} />
-              <HomeQuickActions onOpenBatch={() => setActiveTab('batch')} />
-            </div>
-          ) : activeTab === 'batch' ? (
+      <main
+        className={`flex min-h-0 flex-1 flex-col overflow-hidden transition-opacity duration-200 ${
+          isDisabledView ? 'pointer-events-none opacity-40 grayscale' : ''
+        }`}
+      >
+        {activeTab === 'home' ? (
+          <div className="flex flex-1 flex-col gap-3 overflow-y-auto p-4">
+            <EngineDropdown state={state} updateState={updateState} />
+            <HomePresetBar
+              state={state}
+              updateState={updateState}
+              onOpenSettings={openSettingsSection}
+            />
+            <HomeLivePulse onOpenBatch={() => setActiveTab('batch')} />
+            <HomeActiveStackCard
+              state={state}
+              updateState={updateState}
+              onOpenSettings={openSettingsSection}
+            />
+            <HomeQuickActions onOpenBatch={() => setActiveTab('batch')} />
+          </div>
+        ) : activeTab === 'batch' ? (
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-3">
             <BatchScanPanel state={state} updateState={updateState} />
-          ) : (
-            <SettingsView state={state} updateState={updateState} />
-          )}
-        </div>
-      </div>
+          </div>
+        ) : (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <SettingsView
+              state={state}
+              updateState={updateState}
+              activeSection={settingsSection}
+              onSelectSection={setSettingsSection}
+            />
+          </div>
+        )}
+      </main>
 
-      {/* Footer Action: ONLY Open Edit Studio lives through all panels */}
-      <div className="px-3.5 pb-3.5 flex flex-col gap-2">
+      {/* Compact Studio Launcher — always active even when site/extension is paused */}
+      <div className="shrink-0 border-t border-[var(--color-dust)]/20 bg-[var(--color-paper)] px-3 py-2">
         <button
+          type="button"
           onClick={() => {
             chrome.tabs.create({ url: chrome.runtime.getURL('index.html') });
           }}
-          className="w-full py-2.5 bg-[var(--color-ink)] text-[var(--color-paper)] font-bold rounded hover:bg-[var(--color-accent-fill)] transition-colors flex items-center justify-center gap-2 cursor-pointer"
+          className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--color-ink)] text-xs font-medium text-[var(--color-paper)] transition-colors hover:bg-[var(--color-accent-fill)] hover:text-white cursor-pointer"
           title="Open manga editing studio in a new tab"
         >
-          Open Edit Studio <span className="opacity-70">↗</span>
+          <span>Open Edit Studio</span>
+          <ArrowUpRight size={14} strokeWidth={1.5} className="opacity-80" />
         </button>
       </div>
+
+      {/* Labeled Bottom Navigation Bar */}
+      <nav
+        aria-label="Popup sections"
+        className="grid h-12 shrink-0 grid-cols-3 gap-1 border-t border-[var(--color-dust)]/25 bg-[var(--color-vellum)] px-2 py-1.5"
+      >
+        <button
+          type="button"
+          onClick={() => setActiveTab('home')}
+          aria-current={activeTab === 'home' ? 'page' : undefined}
+          className={`flex items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+            activeTab === 'home'
+              ? 'bg-[var(--color-paper)] text-[var(--color-ink)]'
+              : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
+          }`}
+        >
+          <Home
+            size={16}
+            strokeWidth={1.5}
+            className={activeTab === 'home' ? 'text-[var(--color-editorial)]' : ''}
+          />
+          <span>Home</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('batch')}
+          aria-current={activeTab === 'batch' ? 'page' : undefined}
+          className={`flex items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+            activeTab === 'batch'
+              ? 'bg-[var(--color-paper)] text-[var(--color-ink)]'
+              : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
+          }`}
+        >
+          <Layers
+            size={16}
+            strokeWidth={1.5}
+            className={activeTab === 'batch' ? 'text-[var(--color-editorial)]' : ''}
+          />
+          <span>Chapter</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('settings')}
+          aria-current={activeTab === 'settings' ? 'page' : undefined}
+          className={`flex items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+            activeTab === 'settings'
+              ? 'bg-[var(--color-paper)] text-[var(--color-ink)]'
+              : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
+          }`}
+        >
+          <Settings
+            size={16}
+            strokeWidth={1.5}
+            className={activeTab === 'settings' ? 'text-[var(--color-editorial)]' : ''}
+          />
+          <span>Settings</span>
+        </button>
+      </nav>
     </div>
   );
 }
@@ -325,5 +414,5 @@ if (!root) {
 root.render(
   <StrictMode>
     <PopupApp />
-  </StrictMode>
+  </StrictMode>,
 );

@@ -13,8 +13,8 @@ import {
 } from './pipelinePresets';
 import type { BubbleDetectionMode } from './types';
 
-const SUPPORTED_ENGINES = new Set(['gg-translate', 'webllm-test']);
-const SUPPORTED_INPAINTS = new Set(['none', 'simple', 'telea', 'lama-manga']);
+const SUPPORTED_ENGINES = new Set(['gg-translate', 'webllm-test', 'gemma3-1b-it-q4f16_1-MLC']);
+const SUPPORTED_INPAINTS = new Set(['none', 'simple', 'telea', 'aotgan', 'lama-manga']);
 const SUPPORTED_COLORS = new Set(['none', 'manga-colorization-v2']);
 const SUPPORTED_OCR = new Set(['v6-small', 'v6-tiny', 'v6-manga']);
 const SUPPORTED_BUBBLE_MODES = new Set<BubbleDetectionMode>(['off', 'heuristic', 'neural']);
@@ -42,7 +42,7 @@ const validators: PipelinePresetValidators = {
 };
 
 describe('pipeline preset defaults', () => {
-  it('exports the documented limits and three starter presets', () => {
+  it('exports the documented limits and starter presets including mobile tiers', () => {
     expect(MAX_PIPELINE_PRESETS).toBe(20);
     expect(MAX_PRESET_NAME_LENGTH).toBe(32);
     expect(DEFAULT_PIPELINE_PRESETS).toEqual([
@@ -74,6 +74,36 @@ describe('pipeline preset defaults', () => {
         activeColorId: 'none',
         activeOcrId: 'v6-manga',
         bubbleMode: 'neural',
+        renderFontPresetId: 'comic',
+      },
+      {
+        id: 'mobile-manga',
+        name: 'Mobile Manga',
+        activeEngineId: 'gg-translate',
+        activeInpaintId: 'telea',
+        activeColorId: 'none',
+        activeOcrId: 'v6-manga',
+        bubbleMode: 'heuristic',
+        renderFontPresetId: 'comic',
+      },
+      {
+        id: 'mobile-pro',
+        name: 'Mobile Pro',
+        activeEngineId: 'gg-translate',
+        activeInpaintId: 'aotgan',
+        activeColorId: 'none',
+        activeOcrId: 'v6-manga',
+        bubbleMode: 'neural',
+        renderFontPresetId: 'comic',
+      },
+      {
+        id: 'mobile-local-ai',
+        name: 'Mobile Local AI',
+        activeEngineId: 'gemma3-1b-it-q4f16_1-MLC',
+        activeInpaintId: 'telea',
+        activeColorId: 'none',
+        activeOcrId: 'v6-small',
+        bubbleMode: 'heuristic',
         renderFontPresetId: 'comic',
       },
     ]);

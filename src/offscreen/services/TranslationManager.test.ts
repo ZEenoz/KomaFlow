@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TranslationManager } from './TranslationManager';
 import { DEFAULT_POPUP_STATE } from '../../shared/types';
+import type { PopupState } from '../../shared/types';
+import { REMOTE_PROTOCOL_VERSION, type RemoteServerConfig } from '../../shared/remoteServer';
 import type { TranslationOptions } from '../engines/translation/BaseEngine';
 
 type Deferred<T> = {
@@ -25,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   initProgressCallbacks: [] as Array<unknown>,
   translateArguments: [] as Array<[string[], string, string, unknown?]>,
   customTranslateReturn: null as string[] | null,
+  customApiConfigs: [] as unknown[],
   echoFirstEngine: false,
   echoAllEngines: false,
 }));
@@ -91,6 +94,9 @@ function createMockEngine(id: string) {
 vi.mock('../engines/translation/CustomApiEngine', () => ({
   CustomApiEngine: class {
     private readonly mock = createMockEngine('custom-api');
+    constructor(config?: unknown) {
+      mocks.customApiConfigs.push(config);
+    }
     init = this.mock.init;
     translate = this.mock.translate;
     destroy = this.mock.destroy;
@@ -156,6 +162,7 @@ describe('TranslationManager Waterfall Logic', () => {
     mocks.initProgressCallbacks = [];
     mocks.translateArguments = [];
     mocks.customTranslateReturn = null;
+    mocks.customApiConfigs = [];
     mocks.echoFirstEngine = false;
     mocks.echoAllEngines = false;
   });
@@ -629,5 +636,116 @@ describe('TranslationManager Waterfall Logic', () => {
     await expect(manager.processTranslation(['Retry'])).resolves.toEqual(['Mock translated from fallback']);
     expect(mocks.instantiatedIds).toEqual(['gg-translate', 'SmolLM2-135M-Instruct-q0f16-MLC']);
     expect(mocks.destroyedIds).toEqual(['gg-translate']);
+  });
+});
+
+describe('Remote GPU translation resolution', () => {
+  let manager: TranslationManager;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    manager = new TranslationManager();
+    mocks.engineCounter = 0;
+    mocks.instantiatedIds = [];
+    mocks.destroyedIds = [];
+    mocks.failFirstTranslate = false;
+    mocks.failAllTranslate = false;
+    mocks.customApiConfigs = [];
+  });
+
+  /**
+   * Builds popup state selecting one remote translate model with the requested fallback policy.
+   *
+   * @param fallbackToLocal - Server fallback policy.
+   * @param localFallbacks - Optional per-stage override from the server config.
+   * @returns Popup state with the remote engine as the primary and no static fallback chain.
+   */
+  function remoteState(
+    fallbackToLocal: boolean,
+    localFallbacks?: RemoteServerConfig['localFallbacks'],
+  ): PopupState {
+    const server: RemoteServerConfig = {
+      id: 'rsrv_1',
+      name: 'Zexnoz GPU',
+      baseUrl: 'https://api.zexnoz.dev',
+      apiKey: 'remote-key',
+      fallbackToLocal,
+      localFallbacks,
+      capabilitiesFetchedAt: 1,
+      capabilities: {
+        protocolVersion: REMOTE_PROTOCOL_VERSION,
+        serverName: 'Zexnoz',
+        ocr: [],
+        bubble: [],
+        inpaint: [],
+        translate: [{ id: 'gemma4', name: 'Gemma 4', outputMode: 'json-schema' }],
+      },
+    };
+    return {
+      ...DEFAULT_POPUP_STATE,
+      activeEngineId: 'remote:rsrv_1:gemma4',
+      fallbackChain: [],
+      customApis: [],
+      remoteServers: [server],
+    };
+  }
+
+  it('resolves a remote primary into a CustomApiEngine targeting the gateway /v1 root', async () => {
+    await manager.processTranslation(['Hello'], 'auto', 'en', undefined, remoteState(false));
+
+    expect(mocks.customApiConfigs).toEqual([{
+      id: 'remote:rsrv_1:gemma4',
+      provider: 'openai-compatible',
+      modelName: 'gemma4',
+      apiKey: 'remote-key',
+      baseUrl: 'https://api.zexnoz.dev/v1',
+      outputMode: 'json-schema',
+    }]);
+    expect(mocks.instantiatedIds).toEqual(['custom-api']);
+  });
+
+  it('appends the server local fallback and emits a notice when fallbackToLocal is true', async () => {
+    const onFallback = vi.fn();
+    mocks.failFirstTranslate = true;
+
+    await expect(
+      manager.processTranslation(['Hello'], 'auto', 'en', undefined, remoteState(true), onFallback),
+    ).resolves.toEqual(['Mock translated from fallback']);
+
+    expect(mocks.instantiatedIds).toEqual(['custom-api', 'gg-translate']);
+    expect(onFallback).toHaveBeenCalledWith({
+      stage: 'translate',
+      serverName: 'Zexnoz GPU',
+      reason: 'Crash',
+      fallbackLabel: 'gg-translate',
+    });
+    expect(mockChromeSendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'REMOTE_STAGE_FALLBACK',
+      source: 'offscreen',
+      event: true,
+      payload: expect.objectContaining({ stage: 'translate', fallbackLabel: 'gg-translate' }),
+    }));
+  });
+
+  it('honors a configured local translate fallback override', async () => {
+    mocks.failFirstTranslate = true;
+    const state = remoteState(true, { translate: 'cloudflare-translate' });
+
+    await expect(manager.processTranslation(['Hello'], 'auto', 'en', undefined, state))
+      .resolves.toEqual(['Mock translated from fallback']);
+
+    expect(mocks.instantiatedIds).toEqual(['custom-api', 'cloudflare-translate']);
+  });
+
+  it('rejects a remote primary failure when fallbackToLocal is false and no chain exists', async () => {
+    const onFallback = vi.fn();
+    mocks.failFirstTranslate = true;
+
+    await expect(
+      manager.processTranslation(['Hello'], 'auto', 'en', undefined, remoteState(false), onFallback),
+    ).rejects.toThrow('All engines in the waterfall chain failed. Last error: Crash');
+
+    expect(mocks.instantiatedIds).toEqual(['custom-api']);
+    expect(onFallback).not.toHaveBeenCalled();
   });
 });

@@ -4,7 +4,11 @@ import type { IBubbleEngine, BubbleDetectionResult, BubbleEngineOptions } from '
 import type { InitializationLifecycleCallback } from './OcrManager';
 import { HeuristicBubbleEngine } from '../engines/bubble/HeuristicBubbleEngine';
 import { NeuralBubbleEngine } from '../engines/bubble/NeuralBubbleEngine';
+import { RemoteBubbleEngine } from '../engines/bubble/RemoteBubbleEngine';
 import { isBubbleGpuAvailable } from '../../shared/utils/hardwareUtils';
+import { isRemoteEngineId } from '../../shared/remoteServer';
+import type { RemotePageSession } from './RemotePageSession';
+import { requireRemoteEndpoint, type RemoteEngineContext } from './RemoteEngineContext';
 
 /**
  * Bubble Subsystem Lifecycle Manager.
@@ -14,6 +18,8 @@ import { isBubbleGpuAvailable } from '../../shared/utils/hardwareUtils';
 export class BubbleManager {
   private activeEngine: IBubbleEngine | null = null;
   private activeMode: BubbleDetectionMode | null = null;
+  /** Page session the active remote engine is bound to, so a new job never reuses a stale one. */
+  private activeRemoteSession: RemotePageSession | null = null;
   private activeUsers = 0;
   private lifecycleQueue: Promise<void> = Promise.resolve();
 
@@ -47,9 +53,17 @@ export class BubbleManager {
    * Creates an engine instance conforming to the requested bubble mode.
    *
    * @param mode - Configured bubble detection mode ('heuristic' | 'neural' | 'off').
+   * @param remoteContext - Server snapshots and page session used when `mode` is remote.
    * @returns IBubbleEngine implementation.
    */
-  private createEngine(mode: BubbleDetectionMode): IBubbleEngine | null {
+  private createEngine(
+    mode: BubbleDetectionMode,
+    remoteContext?: RemoteEngineContext,
+  ): IBubbleEngine | null {
+    if (isRemoteEngineId(mode)) {
+      const endpoint = requireRemoteEndpoint(remoteContext, 'bubble', mode);
+      return new RemoteBubbleEngine(endpoint, remoteContext?.session);
+    }
     if (mode === 'neural') {
       return new NeuralBubbleEngine();
     }
@@ -78,12 +92,14 @@ export class BubbleManager {
    * @param mode - Requested bubble detection mode.
    * @param popupState - Settings state for WebGPU overrides.
    * @param onInitialization - Optional lifecycle progress callback.
+   * @param remoteContext - Optional Remote GPU wiring; required when `mode` is a remote reference.
    * @returns Leased engine and idempotent release callback.
    */
   async acquireEngine(
     mode: BubbleDetectionMode,
     popupState?: PopupState,
-    onInitialization?: InitializationLifecycleCallback
+    onInitialization?: InitializationLifecycleCallback,
+    remoteContext?: RemoteEngineContext,
   ): Promise<{ engine: IBubbleEngine | null; release: () => void }> {
     return this.serializeLifecycle(async () => {
       const options = this.resolveEngineOptions(popupState);
@@ -91,8 +107,12 @@ export class BubbleManager {
         !this.activeEngine ||
         typeof this.activeEngine.isProviderCurrent !== 'function' ||
         (await this.activeEngine.isProviderCurrent(options));
+      const requestedSession = remoteContext?.session ?? null;
+      const sessionChanged = isRemoteEngineId(mode)
+        ? requestedSession !== this.activeRemoteSession
+        : this.activeRemoteSession !== null;
 
-      const shouldRecreate = this.activeMode !== mode || !isProviderCurrent;
+      const shouldRecreate = this.activeMode !== mode || sessionChanged || !isProviderCurrent;
 
       if (shouldRecreate) {
         if (this.activeEngine) {
@@ -101,10 +121,11 @@ export class BubbleManager {
           await this.activeEngine.destroy();
           this.activeEngine = null;
           this.activeMode = null;
+          this.activeRemoteSession = null;
         }
 
         if (!this.activeEngine) {
-          const newEngine = this.createEngine(mode);
+          const newEngine = this.createEngine(mode, remoteContext);
           if (newEngine) {
             const isNeural = mode === 'neural';
             if (isNeural) {
@@ -118,6 +139,7 @@ export class BubbleManager {
               }
             }
             this.activeEngine = newEngine;
+            this.activeRemoteSession = isRemoteEngineId(mode) ? (remoteContext?.session ?? null) : null;
           }
         }
         this.activeMode = mode;
@@ -178,6 +200,7 @@ export class BubbleManager {
         await this.activeEngine.destroy();
         this.activeEngine = null;
         this.activeMode = null;
+        this.activeRemoteSession = null;
       }
     });
   }

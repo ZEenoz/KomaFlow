@@ -8,7 +8,14 @@ import { findAlreadyTargetLines } from '../engines/translation/targetLanguageOra
 import { GoogleTranslateEngine } from '../engines/translation/GoogleTranslateEngine';
 import { CustomApiEngine } from '../engines/translation/CustomApiEngine';
 import { CloudflareTranslateEngine } from '../engines/translation/CloudflareTranslateEngine';
-import type { CustomApiConfig, PopupState } from '../../shared/types';
+import type { CustomApiConfig, PopupState, RemoteStageFallbackMessage } from '../../shared/types';
+import {
+  DEFAULT_REMOTE_LOCAL_FALLBACKS,
+  isRemoteEngineId,
+  resolveRemoteModel,
+  type RemoteServerConfig,
+  type ResolvedRemoteModel,
+} from '../../shared/remoteServer';
 import modelsRegistryData from '../../shared/models-registry.json';
 import type { InitializationLifecycleCallback } from './OcrManager';
 
@@ -116,6 +123,8 @@ export class TranslationManager {
    * @param onInitialization - Optional WebLLM cold-initialization lifecycle callback.
    * @param providedPopupState - Optional state already read by pipeline/Studio to avoid duplicate IPC;
    * terminology is detached and frozen before engine initialization or fallback awaits.
+   * @param onRemoteFallback - Optional listener for the remote-to-local fallback notice; the same
+   * payload is also emitted to the background for the reader/Studio toast.
    * @returns Translated strings from the first successful engine.
    */
   async processTranslation(
@@ -124,6 +133,7 @@ export class TranslationManager {
     targetLang: string = 'English',
     onInitialization?: InitializationLifecycleCallback,
     providedPopupState?: PopupState,
+    onRemoteFallback?: (payload: RemoteStageFallbackMessage['payload']) => void,
   ): Promise<string[]> {
     console.log('[TranslationManager] Starting translation process...');
 
@@ -150,8 +160,22 @@ export class TranslationManager {
         })
       : undefined;
     const primaryEngineId = popupState.activeEngineId;
+    const remoteServers = popupState.remoteServers ?? [];
     const fallbackChain: string[] = popupState.fallbackChain || [];
-    let engineSequence = [primaryEngineId, ...fallbackChain].filter(Boolean);
+    const engineSequence = [primaryEngineId, ...fallbackChain].filter(Boolean);
+    // A remote primary with no configured chain gets its server's zero-download local fallback
+    // appended. The fallback is only used if the remote stage actually fails, and its emission is
+    // tied to that failure below.
+    const appendedFallbacks = new Map<string, { server: RemoteServerConfig; fallbackLabel: string }>();
+    if (fallbackChain.length === 0 && isRemoteEngineId(primaryEngineId)) {
+      const resolved = resolveRemoteModel(remoteServers, 'translate', primaryEngineId);
+      if (resolved?.server.fallbackToLocal === true) {
+        const fallbackLabel = resolved.server.localFallbacks?.translate
+          ?? DEFAULT_REMOTE_LOCAL_FALLBACKS.translate;
+        engineSequence.push(fallbackLabel);
+        appendedFallbacks.set(primaryEngineId, { server: resolved.server, fallbackLabel });
+      }
+    }
 
     console.log('[TranslationManager] Engine waterfall sequence:', engineSequence);
 
@@ -167,7 +191,16 @@ export class TranslationManager {
         console.log(`[TranslationManager] Attempting translation with engine: ${engineId} (Attempt ${i + 1}/${engineSequence.length})`);
 
         const loadStart = import.meta.env.DEV ? performance.now() : 0;
-        const customApi = popupState.customApis?.find((api) => api.id === engineId);
+        const remoteModel = isRemoteEngineId(engineId)
+          ? resolveRemoteModel(remoteServers, 'translate', engineId)
+          : null;
+        if (isRemoteEngineId(engineId) && !remoteModel) {
+          throw new Error(
+            `Remote translation engine ${engineId} is not available on any registered server.`,
+          );
+        }
+        const customApi = popupState.customApis?.find((api) => api.id === engineId)
+          ?? (remoteModel ? this.buildRemoteCustomApi(engineId, remoteModel) : undefined);
         lease = await this.acquireEngine(engineId, undefined, customApi, onInitialization);
         const loadMs = import.meta.env.DEV ? performance.now() - loadStart : 0;
 
@@ -224,6 +257,15 @@ export class TranslationManager {
         const errorMsg = error instanceof Error ? error.message : String(error);
         console.warn(`[TranslationManager] Engine ${engineId} failed: ${errorMsg}. Falling back to next engine in chain...`, error);
 
+        const appended = appendedFallbacks.get(engineId);
+        if (appended && i < engineSequence.length - 1) {
+          this.notifyRemoteTranslationFallback(
+            appended.server,
+            errorMsg,
+            appended.fallbackLabel,
+            onRemoteFallback,
+          );
+        }
         if (i === engineSequence.length - 1) {
           throw new Error(`All engines in the waterfall chain failed. Last error: ${errorMsg}`);
         }
@@ -233,6 +275,66 @@ export class TranslationManager {
     }
 
     throw new Error('Translation failed unexpectedly.');
+  }
+
+  /**
+   * Builds the OpenAI-compatible custom API configuration a remote translation model exposes.
+   *
+   * The gateway serves the same `/v1/chat/completions` contract as a user-configured custom API, so
+   * the existing engine inherits glossary, prompting, batching, retry, and script validation.
+   *
+   * @param engineId - Canonical `remote:<serverId>:<modelId>` reference.
+   * @param resolved - Server and translate model resolved from the reference.
+   * @returns Configuration for {@link CustomApiEngine}.
+   */
+  private buildRemoteCustomApi(
+    engineId: string,
+    resolved: ResolvedRemoteModel<'translate'>,
+  ): CustomApiConfig {
+    return {
+      id: engineId,
+      provider: 'openai-compatible',
+      modelName: resolved.model.id,
+      apiKey: resolved.server.apiKey,
+      baseUrl: `${resolved.server.baseUrl}/v1`,
+      outputMode: resolved.model.outputMode ?? 'json-schema',
+    };
+  }
+
+  /**
+   * Reports that a remote translation stage fell back to its local engine.
+   *
+   * The listener runs first so a caller can surface the notice synchronously in tests and Studio;
+   * the runtime event then reaches the reader tab through the background forwarder.
+   *
+   * @param server - Server whose remote stage failed.
+   * @param reason - Short failure reason.
+   * @param fallbackLabel - Local engine that handled the stage instead.
+   * @param onRemoteFallback - Optional listener for the notice payload.
+   * @returns Nothing.
+   */
+  private notifyRemoteTranslationFallback(
+    server: RemoteServerConfig,
+    reason: string,
+    fallbackLabel: string,
+    onRemoteFallback?: (payload: RemoteStageFallbackMessage['payload']) => void,
+  ): void {
+    const payload: RemoteStageFallbackMessage['payload'] = {
+      stage: 'translate',
+      serverName: server.name,
+      reason,
+      fallbackLabel,
+    };
+    onRemoteFallback?.(payload);
+    Promise.resolve(chrome.runtime.sendMessage({
+      type: 'REMOTE_STAGE_FALLBACK',
+      target: 'background',
+      source: 'offscreen',
+      event: true,
+      payload,
+    })).catch((error: unknown) => {
+      console.warn('[TranslationManager] Failed to emit remote fallback notice:', error);
+    });
   }
 
   /**

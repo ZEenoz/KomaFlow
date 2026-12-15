@@ -1,19 +1,9 @@
 import type { Point2D } from './BaseInpaintEngine';
 import { LamaBaseInpaintEngine } from './LamaBaseInpaintEngine';
+import { planLamaPatches } from './lamaPatchPlanner';
 
-/** Padding margin around each speech bubble component in pixels (matches XianScan pad = 24). */
-const LAMA_PATCH_PAD = 24;
-/** Dimension snapping bucket size to avoid GPU driver shader recompilation pauses (matches XianScan DirectML 64px rule). */
-const LAMA_BUCKET_SIZE = 64;
 /** Stroke expansion applied to text polygon masks to swallow character anti-aliasing edges. */
 const LAMA_MASK_STROKE_WIDTH = 4;
-
-interface BoundingBox {
-  minX: number;
-  minY: number;
-  maxX: number;
-  maxY: number;
-}
 
 /**
  * Tier 4 Inpainting Engine: LaMa Manga.
@@ -94,56 +84,18 @@ export class LamaMangaInpaintEngine extends LamaBaseInpaintEngine {
       finalCtx.putImageData(nativeImgData, 0, 0);
     }
 
-    // 2. Extract bubble components: group text lines that belong to the same bubble (gap <= PAD)
-    const getPolygonBox = (poly: Point2D[]): BoundingBox => {
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-      for (const p of poly) {
-        if (p.x < minX) minX = p.x;
-        if (p.x > maxX) maxX = p.x;
-        if (p.y < minY) minY = p.y;
-        if (p.y > maxY) maxY = p.y;
-      }
-      return { minX, minY, maxX, maxY };
-    };
-
-    const boxes: BoundingBox[] = (polygons || []).map(getPolygonBox);
-
-    let merged = true;
-    while (merged) {
-      merged = false;
-      for (let i = 0; i < boxes.length; i++) {
-        for (let j = i + 1; j < boxes.length; j++) {
-          const a = boxes[i];
-          const b = boxes[j];
-          const intersects = !(
-            a.maxX + LAMA_PATCH_PAD < b.minX - LAMA_PATCH_PAD ||
-            a.minX - LAMA_PATCH_PAD > b.maxX + LAMA_PATCH_PAD ||
-            a.maxY + LAMA_PATCH_PAD < b.minY - LAMA_PATCH_PAD ||
-            a.minY - LAMA_PATCH_PAD > b.maxY + LAMA_PATCH_PAD
-          );
-          if (intersects) {
-            boxes[i] = {
-              minX: Math.min(a.minX, b.minX),
-              minY: Math.min(a.minY, b.minY),
-              maxX: Math.max(a.maxX, b.maxX),
-              maxY: Math.max(a.maxY, b.maxY),
-            };
-            boxes.splice(j, 1);
-            merged = true;
-            break;
-          }
-        }
-        if (merged) break;
-      }
-    }
+    // 2. Plan localized patches: group text lines that belong to the same bubble, clamp each padded
+    // crop to the image, and snap model dimensions to the shared bucket size.
+    const hasTextPolygons = Boolean(polygons && polygons.length > 0);
+    const patches = planLamaPatches(polygons ?? [], width, height);
 
     // If strokeMaskCanvas was provided without polygons, fallback to whole image
-    if (boxes.length === 0 && strokeMaskCanvas) {
-      boxes.push({ minX: 0, minY: 0, maxX: width, maxY: height });
+    if (!hasTextPolygons && strokeMaskCanvas) {
+      patches.push(...planLamaPatches([wholeImagePolygon(width, height)], width, height));
     }
 
     const startTime = performance.now();
-    console.log(`[LamaMangaInpaintEngine] Starting localized patch inpainting for ${boxes.length} bubble components using ${this.activeProvider}.`);
+    console.log(`[LamaMangaInpaintEngine] Starting localized patch inpainting for ${patches.length} bubble components using ${this.activeProvider}.`);
 
     // Scratch canvases and typed arrays are allocated once per inpaint call and resized dynamically to avoid churn.
     const imageScratch = await this.createCanvas(1, 1);
@@ -157,20 +109,10 @@ export class LamaMangaInpaintEngine extends LamaBaseInpaintEngine {
 
     try {
       // 3. Process each speech bubble component independently at 1:1 native resolution
-      for (let i = 0; i < boxes.length; i++) {
-        const b = boxes[i];
-        const x0 = Math.max(0, Math.floor(b.minX - LAMA_PATCH_PAD));
-        const y0 = Math.max(0, Math.floor(b.minY - LAMA_PATCH_PAD));
-        const x1 = Math.min(width, Math.ceil(b.maxX + LAMA_PATCH_PAD));
-        const y1 = Math.min(height, Math.ceil(b.maxY + LAMA_PATCH_PAD));
-
-        const pw = x1 - x0;
-        const ph = y1 - y0;
-        if (pw < 8 || ph < 8) continue;
-
-        // Snap dimensions to 64px multiple (XianScan DirectML rule) to avoid GPU shader recompilations
-        const snapW = Math.max(64, Math.ceil(pw / LAMA_BUCKET_SIZE) * LAMA_BUCKET_SIZE);
-        const snapH = Math.max(64, Math.ceil(ph / LAMA_BUCKET_SIZE) * LAMA_BUCKET_SIZE);
+      for (const patch of patches) {
+        const { x: x0, y: y0, w: pw, h: ph, snapW, snapH } = patch;
+        const x1 = x0 + pw;
+        const y1 = y0 + ph;
 
         if (snapW > scratchWidth || snapH > scratchHeight) {
           scratchWidth = Math.max(scratchWidth, snapW);
@@ -302,8 +244,26 @@ export class LamaMangaInpaintEngine extends LamaBaseInpaintEngine {
     }
 
     const endTime = performance.now();
-    console.log(`[LamaMangaInpaintEngine] Localized patch inpainting completed in ${(endTime - startTime).toFixed(2)}ms for ${boxes.length} bubbles.`);
+    console.log(`[LamaMangaInpaintEngine] Localized patch inpainting completed in ${(endTime - startTime).toFixed(2)}ms for ${patches.length} bubbles.`);
 
     return await this.canvasToArrayBuffer(finalCanvas);
   }
+}
+
+/**
+ * Builds a rectangle polygon covering the whole source image.
+ *
+ * Used only for stroke-mask-only inpaint calls, which have no text polygons to bound.
+ *
+ * @param width - Source image width in pixels.
+ * @param height - Source image height in pixels.
+ * @returns Four corner points of the full image in clockwise order.
+ */
+function wholeImagePolygon(width: number, height: number): Point2D[] {
+  return [
+    { x: 0, y: 0 },
+    { x: width, y: 0 },
+    { x: width, y: height },
+    { x: 0, y: height },
+  ];
 }

@@ -77,10 +77,10 @@ describe('HomePresetBar', () => {
     });
   }
 
-  /** Finds a button by its trimmed label. @param text - Exact label. @returns Matching button. */
+  /** Finds a button by its exact trimmed label or accessible aria-label. @param text - Exact label. @returns Matching button. */
   function buttonByText(text: string): HTMLButtonElement | undefined {
     return Array.from(container.querySelectorAll('button'))
-      .find((button) => button.textContent?.trim() === text);
+      .find((button) => button.getAttribute('aria-label') === text || button.textContent?.trim() === text);
   }
 
   /** Types through React's native value setter. @param input - Target input. @param value - Next value. @returns Nothing. */

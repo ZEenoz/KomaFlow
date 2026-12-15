@@ -66,16 +66,16 @@ function countQueueJobs(jobs: readonly QueueJobStatus[]): QueueCounts {
 }
 
 /**
- * Reads the background translation queue for the active Home pulse.
+ * Reads the background translation queue for the active Home chapter progress card.
  *
  * @returns Queue rows, or an empty list when the runtime is unreachable.
  */
 async function fetchQueueJobs(): Promise<QueueJobStatus[]> {
   if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return [];
   try {
-    const response = await chrome.runtime.sendMessage({
+    const response = (await chrome.runtime.sendMessage({
       type: 'GET_QUEUE_STATUS',
-    }) as QueueStatusResponse;
+    })) as QueueStatusResponse;
     return response?.status === 'success' && Array.isArray(response.jobs) ? response.jobs : [];
   } catch {
     return [];
@@ -83,10 +83,10 @@ async function fetchQueueJobs(): Promise<QueueJobStatus[]> {
 }
 
 /**
- * Contextual Home pulse for active jobs and translated chapter pages.
+ * Contextual chapter translation progress bar and reader/ZIP controls placed directly below Presets.
  *
  * @param props - Batch navigation callback.
- * @returns The live pulse, or null when the active tab has nothing in flight or translated.
+ * @returns The chapter progress card, or null when the active tab has nothing in flight or translated.
  */
 export default function HomeLivePulse({ onOpenBatch }: HomeLivePulseProps) {
   const [jobs, setJobs] = useState<QueueJobStatus[]>([]);
@@ -128,10 +128,13 @@ export default function HomeLivePulse({ onOpenBatch }: HomeLivePulseProps) {
 
   const counts = useMemo(() => countQueueJobs(jobs), [jobs]);
   const activeJobs = counts.processing + counts.queued;
+  const totalQueued = counts.processing + counts.queued + counts.done;
   const translatedPages = zipStatus?.total ?? 0;
-  const queueProgress = counts.processing + counts.queued + counts.done > 0
-    ? Math.round((counts.done / (counts.processing + counts.queued + counts.done)) * 100)
-    : 0;
+  const progressPercent = activeJobs > 0 && totalQueued > 0
+    ? Math.round((counts.done / totalQueued) * 100)
+    : translatedPages > 0
+      ? 100
+      : 0;
 
   /** @returns Nothing; opens the distraction-free reader and dismisses the popup. */
   const handleOpenReader = async (): Promise<void> => {
@@ -159,28 +162,48 @@ export default function HomeLivePulse({ onOpenBatch }: HomeLivePulseProps) {
   if (activeJobs === 0 && translatedPages === 0) return null;
 
   return (
-    <div className="flex flex-col gap-2">
-      {activeJobs > 0 ? (
-        <button
-          type="button"
-          onClick={onOpenBatch}
-          title="Open the Batch queue"
-          className="min-h-[44px] w-full rounded-lg border border-[var(--color-dust)] border-opacity-30 bg-[var(--color-vellum)] px-3 py-2 text-left transition-colors hover:border-[var(--color-editorial)] cursor-pointer"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold text-[var(--color-ink)]">
-              {`Processing ${counts.processing} · Queued ${counts.queued} · Done ${counts.done}`}
-            </span>
-            <ChevronRight size={14} className="shrink-0 text-[var(--color-muted)]" />
+    <section
+      aria-label="Chapter translation progress"
+      className="flex flex-col gap-2.5 rounded-xl border border-[var(--color-dust)]/30 bg-[var(--color-vellum)] p-3"
+    >
+      <button
+        type="button"
+        onClick={onOpenBatch}
+        title="Open the Chapter translation queue"
+        className="flex w-full flex-col gap-2 text-left transition-colors cursor-pointer group"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-[13px] font-medium text-[var(--color-ink)]">
+              {activeJobs > 0
+                ? 'Chapter translation'
+                : `${translatedPages} translated ${translatedPages === 1 ? 'page' : 'pages'} ready`}
+            </div>
+            <div className="truncate font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+              {activeJobs > 0
+                ? `Processing ${counts.processing} · Queued ${counts.queued} · Done ${counts.done}`
+                : 'Open Chapter tab to manage or retranslate'}
+            </div>
           </div>
-          <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-[var(--color-paper)]">
-            <div
-              className="h-full rounded-full bg-[var(--color-editorial)] transition-[width] duration-300"
-              style={{ width: `${queueProgress}%` }}
+          <div className="flex shrink-0 items-center gap-1">
+            <span className="font-mono text-xs font-medium tabular-nums text-[var(--color-editorial)]">
+              {progressPercent}%
+            </span>
+            <ChevronRight
+              size={14}
+              strokeWidth={1.5}
+              className="text-[var(--color-muted)] transition-transform group-hover:translate-x-0.5"
             />
           </div>
-        </button>
-      ) : null}
+        </div>
+
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--color-paper)]">
+          <div
+            className="h-full rounded-full bg-[var(--color-editorial)] transition-[width] duration-300"
+            style={{ width: `${progressPercent}%` }}
+          />
+        </div>
+      </button>
 
       {translatedPages > 0 ? (
         <div className="grid grid-cols-2 gap-2">
@@ -188,24 +211,24 @@ export default function HomeLivePulse({ onOpenBatch }: HomeLivePulseProps) {
             type="button"
             onClick={handleOpenReader}
             title="Open the distraction-free chapter reader"
-            className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-md border border-[var(--color-dust)] border-opacity-30 bg-[var(--color-vellum)] px-2 py-1.5 text-xs font-semibold text-[var(--color-ink)] transition-colors hover:border-[var(--color-editorial)] hover:text-[var(--color-editorial)] cursor-pointer"
+            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-[var(--color-dust)]/35 bg-[var(--color-paper)] px-2.5 text-xs font-medium text-[var(--color-ink)] transition-colors hover:border-[var(--color-editorial)]/60 hover:text-[var(--color-editorial)] cursor-pointer"
           >
-            <BookOpen size={14} className="shrink-0 text-[var(--color-editorial)]" />
-            <span className="truncate">{`Reader (${translatedPages})`}</span>
+            <BookOpen size={14} strokeWidth={1.5} className="shrink-0 text-[var(--color-editorial)]" />
+            <span className="truncate tabular-nums">{`Reader (${translatedPages})`}</span>
           </button>
           <button
             type="button"
             onClick={() => void handleExport()}
             disabled={zipBusy}
             title="Download all translated pages as a ZIP archive"
-            className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-md border border-[var(--color-dust)] border-opacity-30 bg-[var(--color-vellum)] px-2 py-1.5 text-xs font-semibold text-[var(--color-ink)] transition-colors hover:border-[var(--color-editorial)] hover:text-[var(--color-editorial)] disabled:cursor-wait disabled:opacity-60 cursor-pointer"
+            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-[var(--color-dust)]/35 bg-[var(--color-paper)] px-2.5 text-xs font-medium text-[var(--color-ink)] transition-colors hover:border-[var(--color-editorial)]/60 hover:text-[var(--color-editorial)] disabled:cursor-wait disabled:opacity-60 cursor-pointer"
           >
             {zipBusy ? (
-              <Loader size={14} className="shrink-0 animate-spin text-[var(--color-editorial)]" />
+              <Loader size={14} strokeWidth={1.5} className="shrink-0 animate-spin text-[var(--color-editorial)]" />
             ) : (
-              <Archive size={14} className="shrink-0 text-[var(--color-editorial)]" />
+              <Archive size={14} strokeWidth={1.5} className="shrink-0 text-[var(--color-editorial)]" />
             )}
-            <span className="truncate">
+            <span className="truncate tabular-nums">
               {zipBusy
                 ? `Exporting${zipStatus && zipStatus.percent > 0 ? ` ${zipStatus.percent}%` : '…'}`
                 : 'ZIP'}
@@ -213,6 +236,6 @@ export default function HomeLivePulse({ onOpenBatch }: HomeLivePulseProps) {
           </button>
         </div>
       ) : null}
-    </div>
+    </section>
   );
 }

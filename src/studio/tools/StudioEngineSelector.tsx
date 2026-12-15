@@ -5,6 +5,12 @@ import { INPAINT_TIER_CATALOG } from '../../shared/inpaintTiers';
 import { COLOR_TIER_CATALOG } from '../../shared/colorTiers';
 import { DEFAULT_OCR_TIER_ID, OCR_TIER_CATALOG } from '../../shared/ocrTiers';
 import { defaultGroupFor, orderEngines } from '../../shared/engineOrdering';
+import { STORAGE_KEYS } from '../../shared/constants';
+import {
+  formatRemoteEngineId,
+  type RemoteServerConfig,
+  type RemoteStageKind,
+} from '../../shared/remoteServer';
 
 export interface EngineOption {
   id: string;
@@ -26,37 +32,86 @@ export const OCR_ENGINE_OPTIONS: EngineOption[] = OCR_TIER_CATALOG.map((tier) =>
   sizeEstimate: tier.sizeEstimate,
 }));
 
+/** Always-ready translation endpoints; remote models are appended from popup state. */
+export const TRANSLATION_ENGINE_OPTIONS: EngineOption[] = [
+  { id: 'gg-translate', name: 'Google Translate', tag: 'Cloud' },
+  { id: 'cloudflare-translate', name: 'Cloudflare AI Translator', tag: 'Cloud' },
+];
+
 interface StudioEngineSelectorProps {
-  category: 'inpaint' | 'ocr' | 'color';
+  category: 'inpaint' | 'ocr' | 'color' | 'translation';
 }
 
 export const StudioEngineSelector: React.FC<StudioEngineSelectorProps> = ({ category }) => {
   const syncWithGlobal = useStudioStore((s) => s.syncWithGlobal);
   const selectedInpaint = useStudioStore((s) => s.selectedInpaintEngineId);
   const selectedOcr = useStudioStore((s) => s.selectedOcrEngineId);
+  const selectedTranslation = useStudioStore((s) => s.selectedTranslationEngineId);
   const selectedColor = useStudioStore((s) => s.selectedColorEngineId);
   const downloadedIds = useStudioStore((s) => s.downloadedModelIds);
   const downloads = useStudioStore((s) => s.modelDownloads);
 
   const [isOpen, setIsOpen] = useState(false);
+  const [remoteServers, setRemoteServers] = useState<RemoteServerConfig[]>([]);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
-  const options =
+  const baseOptions =
     category === 'inpaint'
       ? INPAINT_ENGINE_OPTIONS
       : category === 'ocr'
       ? OCR_ENGINE_OPTIONS
+      : category === 'translation'
+      ? TRANSLATION_ENGINE_OPTIONS
       : COLOR_ENGINE_OPTIONS;
   const currentEngineId =
     category === 'inpaint'
       ? selectedInpaint
       : category === 'ocr'
       ? selectedOcr
+      : category === 'translation'
+      ? selectedTranslation
       : selectedColor;
+
+  useEffect(() => {
+    if (typeof chrome === 'undefined' || !chrome.storage?.local) return;
+    chrome.storage.local.get(STORAGE_KEYS.POPUP_STATE, (data) => {
+      const stored = data[STORAGE_KEYS.POPUP_STATE] as { remoteServers?: RemoteServerConfig[] } | undefined;
+      setRemoteServers(Array.isArray(stored?.remoteServers) ? stored.remoteServers : []);
+    });
+  }, []);
+
+  // Remote stages mirror the popup catalogs; colorization has no remote protocol in v1.
+  const remoteOptions = useMemo<EngineOption[]>(() => {
+    const stage: RemoteStageKind | null =
+      category === 'inpaint' ? 'inpaint' : category === 'ocr' ? 'ocr' : category === 'translation' ? 'translate' : null;
+    if (!stage) return [];
+    return remoteServers.flatMap((server) =>
+      (server.capabilities?.[stage] ?? []).flatMap((model) => {
+        try {
+          return [{
+            id: formatRemoteEngineId(server.id, model.id),
+            name: `${model.name} · ${server.name}`,
+            tag: 'Remote GPU',
+            isModel: false,
+          }];
+        } catch {
+          return [];
+        }
+      }),
+    );
+  }, [category, remoteServers]);
+
+  const options = useMemo(() => [...baseOptions, ...remoteOptions], [baseOptions, remoteOptions]);
   const activeOption = options.find((o) => o.id === currentEngineId) || options[0];
 
   const defaultId =
-    category === 'inpaint' ? 'simple' : category === 'color' ? 'none' : DEFAULT_OCR_TIER_ID;
+    category === 'inpaint'
+      ? 'simple'
+      : category === 'color'
+      ? 'none'
+      : category === 'translation'
+      ? 'gg-translate'
+      : DEFAULT_OCR_TIER_ID;
 
   // Same three-layer order as the popup dropdowns: default -> installed -> not installed.
   const orderedOptions = useMemo(
@@ -166,6 +221,8 @@ export const StudioEngineSelector: React.FC<StudioEngineSelectorProps> = ({ cate
             ? 'Inpaint Model Tier'
             : category === 'ocr'
             ? 'OCR Recognition Tier'
+            : category === 'translation'
+            ? 'Translation Model'
             : 'Colorization Model Tier'}
         </label>
         <button

@@ -5,9 +5,28 @@ import { TeleaInpaintEngine } from '../engines/inpaint/TeleaInpaintEngine';
 import { AotInpaintEngine } from '../engines/inpaint/AotInpaintEngine';
 import { LamaMangaInpaintEngine } from '../engines/inpaint/LamaMangaInpaintEngine';
 import { NoneInpaintEngine } from '../engines/inpaint/NoneInpaintEngine';
+import {
+  hasMaskPatchCapability,
+  RemoteInpaintEngine,
+} from '../engines/inpaint/RemoteInpaintEngine';
+import { isRemoteEngineId, type RemoteEngineId } from '../../shared/remoteServer';
+import type { RemoteEndpointConfig } from './RemoteServerClient';
+import type { RemotePageSession } from './RemotePageSession';
+import { requireRemoteEndpoint, type RemoteEngineContext } from './RemoteEngineContext';
 import type { InitializationLifecycleCallback } from './OcrManager';
 
-export type InpaintTier = 'simple' | 'stroke-fill' | 'telea' | 'aot' | 'aotgan' | 'lama-manga' | 'none';
+/**
+ * Selectable inpainting tier: a built-in local tier or a model advertised by a Remote GPU server.
+ */
+export type InpaintTier =
+  | 'simple'
+  | 'stroke-fill'
+  | 'telea'
+  | 'aot'
+  | 'aotgan'
+  | 'lama-manga'
+  | 'none'
+  | RemoteEngineId;
 type CanonicalInpaintTier = Exclude<InpaintTier, 'aot'>;
 
 /**
@@ -41,6 +60,8 @@ export class InpaintManager {
   private platformInitPromise: Promise<void> | null = null;
   private activeTier: CanonicalInpaintTier | null = null;
   private activeEngine: IInpaintEngine | null = null;
+  /** Page session the active remote engine is bound to, so a new job never reuses a stale one. */
+  private activeRemoteSession: RemotePageSession | null = null;
   private activeUsers = 0;
   private usersDrained: Promise<void> | null = null;
   private resolveUsersDrained: (() => void) | null = null;
@@ -160,12 +181,22 @@ export class InpaintManager {
    *
    * @param tier - Canonical inpaint tier.
    * @param onInitialization - Optional callback notified around genuine cold initialization.
+   * @param remoteEndpoint - Resolved remote endpoint; when set, a remote adapter is created.
+   * @param session - Page session shared with the other remote vision stages.
    * @returns Initialized engine.
    */
   private async createEngine(
     tier: CanonicalInpaintTier,
     onInitialization?: InitializationLifecycleCallback,
+    remoteEndpoint?: RemoteEndpointConfig | null,
+    session?: RemotePageSession,
   ): Promise<IInpaintEngine> {
+    if (remoteEndpoint) {
+      console.log(`[InpaintManager] Instantiating remote inpaint Engine: ${remoteEndpoint.serverName}/${remoteEndpoint.modelId}...`);
+      const engine = new RemoteInpaintEngine(remoteEndpoint, session);
+      await engine.init();
+      return engine;
+    }
     let engine: IInpaintEngine;
     switch (tier) {
       case 'simple': engine = new SimpleInpaintEngine(this.platform); break;
@@ -217,24 +248,39 @@ export class InpaintManager {
    *
    * @param tier - Public inpaint tier.
    * @param onInitialization - Optional lifecycle progress callback.
+   * @param remoteContext - Optional Remote GPU wiring; required when `tier` is a remote reference.
    * @returns Engine and idempotent release callback.
    */
   private async acquireEngine(
     tier: InpaintTier,
     onInitialization?: InitializationLifecycleCallback,
+    remoteContext?: RemoteEngineContext,
   ): Promise<{ engine: IInpaintEngine; release: () => void }> {
-    await this.init();
+    const isRemote = isRemoteEngineId(tier);
+    const remoteEndpoint = isRemote ? requireRemoteEndpoint(remoteContext, 'inpaint', tier) : null;
+    if (!isRemote) await this.init();
     const canonicalTier = this.canonicalizeTier(tier);
     return this.serializeLifecycle(async () => {
-      if (!(await this.canReuseActiveEngine(canonicalTier))) {
+      const requestedSession = remoteContext?.session ?? null;
+      const sessionChanged = isRemote
+        ? requestedSession !== this.activeRemoteSession
+        : this.activeRemoteSession !== null;
+      if (sessionChanged || !(await this.canReuseActiveEngine(canonicalTier))) {
         await this.waitForUsersToDrain();
         if (this.activeEngine) {
           await this.activeEngine.destroy();
           this.activeEngine = null;
           this.activeTier = null;
+          this.activeRemoteSession = null;
         }
-        this.activeEngine = await this.createEngine(canonicalTier, onInitialization);
+        this.activeEngine = await this.createEngine(
+          canonicalTier,
+          onInitialization,
+          remoteEndpoint,
+          remoteContext?.session,
+        );
         this.activeTier = canonicalTier;
+        this.activeRemoteSession = isRemote ? requestedSession : null;
       }
       this.activeUsers += 1;
       let released = false;
@@ -257,6 +303,7 @@ export class InpaintManager {
    * @param tier - Selected inpaint tier.
    * @param _maskRawCanvas - Intentionally unused diagnostic DBNet mask.
    * @param onInitialization - Optional callback notified around genuine cold initialization.
+   * @param remoteContext - Optional Remote GPU wiring; required when `tier` is a remote reference.
    * @returns Cleaned image bytes.
    */
   async eraseText(
@@ -265,13 +312,43 @@ export class InpaintManager {
     tier: InpaintTier = 'telea',
     _maskRawCanvas?: any,
     onInitialization?: InitializationLifecycleCallback,
+    remoteContext?: RemoteEngineContext,
   ): Promise<ArrayBuffer> {
     if (!maskPolygons || maskPolygons.length === 0) return imageBuffer;
-    const { engine, release } = await this.acquireEngine(tier, onInitialization);
+    const { engine, release } = await this.acquireEngine(tier, onInitialization, remoteContext);
     try {
       console.log(`[InpaintManager] Executing inpainting using tier: ${this.canonicalizeTier(tier)}...`);
       // v1 contract: engines build their own masks FROM polygons. DBNet raw mask is not forwarded.
       return await this.serializeInference(() => engine.inpaint(imageBuffer, maskPolygons));
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Cleans one Studio brush crop through a tier exposing brush-mask inpainting.
+   *
+   * The capability is checked through a type guard, so no manager ever downcasts to a concrete
+   * engine class. Tiers without the capability return `null` and leave the crop to the polygon
+   * path, which preserves the existing local Studio behaviour.
+   *
+   * @param imagePatch - Encoded crop containing the pixels to clean.
+   * @param maskPatch - Grayscale brush mask where white marks pixels to erase.
+   * @param tier - Selected inpaint tier.
+   * @param remoteContext - Optional Remote GPU wiring; required when `tier` is a remote reference.
+   * @returns Cleaned image bytes, or `null` when the tier has no brush-mask capability.
+   */
+  async eraseMaskPatch(
+    imagePatch: Blob,
+    maskPatch: Blob,
+    tier: InpaintTier,
+    remoteContext?: RemoteEngineContext,
+  ): Promise<ArrayBuffer | null> {
+    const { engine, release } = await this.acquireEngine(tier, undefined, remoteContext);
+    try {
+      if (!hasMaskPatchCapability(engine)) return null;
+      console.log(`[InpaintManager] Executing brush-mask inpainting using tier: ${this.canonicalizeTier(tier)}...`);
+      return await this.serializeInference(() => engine.inpaintMaskPatch(imagePatch, maskPatch));
     } finally {
       release();
     }
@@ -290,6 +367,7 @@ export class InpaintManager {
         await this.activeEngine.destroy();
         this.activeEngine = null;
         this.activeTier = null;
+        this.activeRemoteSession = null;
       }
     });
   }

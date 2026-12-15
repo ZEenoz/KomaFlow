@@ -1,3 +1,4 @@
+import { ChevronRight } from 'lucide-react';
 import type { PopupState } from '../../shared/types';
 import { BUBBLE_MODE_OPTIONS } from '../../shared/bubbleModes';
 import { COLOR_TIER_CATALOG } from '../../shared/colorTiers';
@@ -9,41 +10,48 @@ import {
   useHomeModelCatalog,
 } from '../services/homeModelCatalog';
 
+type SettingsSection = 'pipeline' | 'type' | 'reading' | 'system';
+
 interface HomeActiveStackCardProps {
   state: PopupState;
   updateState: (updates: Partial<PopupState>) => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (section?: SettingsSection) => void;
 }
 
-interface StatusPillProps {
+interface PipelineRowProps {
   label: string;
+  value: string;
   onClick: () => void;
 }
 
 /**
- * Renders one tappable pipeline status pill.
+ * Renders one aligned pipeline summary row that jumps straight to its Settings rail section.
  *
- * @param props - Pill label and click handler.
- * @returns The status pill button.
+ * @param props - Row key, current active label, and Settings navigation handler.
+ * @returns The interactive pipeline row button.
  */
-function StatusPill({ label, onClick }: StatusPillProps) {
+function PipelineRow({ label, value, onClick }: PipelineRowProps) {
   return (
     <button
       type="button"
       onClick={onClick}
-      title={`${label} — open Settings`}
-      className="inline-flex min-h-[36px] items-center rounded-full border border-[var(--color-dust)] border-opacity-40 bg-[var(--color-paper)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-ink)] transition-colors hover:border-[var(--color-editorial)] hover:text-[var(--color-editorial)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-editorial)] cursor-pointer"
+      title={`${label} · ${value} — open in Settings`}
+      className="flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2 text-left transition-colors hover:bg-[var(--color-paper)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-editorial)] cursor-pointer"
     >
-      {label}
+      <span className="shrink-0 text-xs text-[var(--color-muted)]">{`${label} · `}</span>
+      <span className="flex min-w-0 items-center gap-1 text-xs font-medium text-[var(--color-ink)]">
+        <span className="truncate">{value}</span>
+        <ChevronRight size={13} strokeWidth={1.5} className="shrink-0 text-[var(--color-muted)]" />
+      </span>
     </button>
   );
 }
 
 /**
- * Shows the active pipeline and lets the user switch translation engines without leaving Home.
+ * Shows the active translation pipeline and lets the user switch engines or jump to a Settings section.
  *
  * @param props - Live popup state, its updater, and the Settings navigation callback.
- * @returns The active-stack card.
+ * @returns The active-pipeline card.
  */
 export default function HomeActiveStackCard({
   state,
@@ -58,12 +66,14 @@ export default function HomeActiveStackCard({
   if (!selectable.some((engine) => engine.id === state.activeEngineId)) {
     const current = engines.find((engine) => engine.id === state.activeEngineId);
     const isSignedOutCloud = state.activeEngineId === CLOUD_ENGINE_ID;
-    selectable.push(current ?? {
-      id: state.activeEngineId,
-      name: isSignedOutCloud ? 'Cloud Shared Pool (sign in)' : state.activeEngineId,
-      kind: isSignedOutCloud ? 'cloud' : 'local',
-      isDownloaded: isSignedOutCloud,
-    });
+    selectable.push(
+      current ?? {
+        id: state.activeEngineId,
+        name: isSignedOutCloud ? 'Cloud Shared Pool (sign in)' : state.activeEngineId,
+        kind: isSignedOutCloud ? 'cloud' : 'local',
+        isDownloaded: isSignedOutCloud,
+      },
+    );
   }
 
   const ocrLabel = OCR_TIER_CATALOG.find(
@@ -82,26 +92,33 @@ export default function HomeActiveStackCard({
   return (
     <section
       aria-label="Active translation stack"
-      className="flex flex-col gap-2.5 rounded-lg border border-[var(--color-dust)] border-opacity-30 bg-[var(--color-vellum)] p-3"
+      className="flex flex-col gap-2.5 rounded-xl border border-[var(--color-dust)]/30 bg-[var(--color-vellum)] p-3"
     >
       <div className="flex items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold text-[var(--color-ink)]">Active Stack</h2>
-        {isCloudActive ? (
-          <span className="rounded-full border border-[var(--color-editorial)]/30 bg-[var(--color-editorial)]/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-[var(--color-editorial)]">
-            {cloudQuota} left
-          </span>
-        ) : null}
+        <h2 className="text-[13px] font-medium text-[var(--color-ink)]">Active pipeline</h2>
+        <div className="flex items-center gap-1.5">
+          {isCloudActive ? (
+            <span className="rounded-md border border-[var(--color-editorial)]/30 bg-[var(--color-editorial)]/10 px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-[var(--color-editorial)]">
+              {cloudQuota} left
+            </span>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => onOpenSettings('system')}
+            className="rounded-md border border-[var(--color-dust)]/35 bg-[var(--color-paper)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--color-muted)] transition-colors hover:border-[var(--color-editorial)]/60 hover:text-[var(--color-ink)] cursor-pointer"
+          >
+            {gpuLabel}
+          </button>
+        </div>
       </div>
 
       <label className="flex flex-col gap-1">
-        <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
-          Translate Engine
-        </span>
+        <span className="text-xs text-[var(--color-muted)]">Translate engine</span>
         <select
           aria-label="Translate Engine"
           value={state.activeEngineId}
           onChange={(event) => updateState({ activeEngineId: event.target.value })}
-          className="min-h-[36px] w-full rounded-md border border-[var(--color-dust)] border-opacity-50 bg-[var(--color-paper)] px-2.5 py-1.5 text-sm font-medium text-[var(--color-ink)] focus:border-[var(--color-editorial)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-editorial)]/30 cursor-pointer"
+          className="h-9 w-full rounded-lg border border-[var(--color-dust)]/45 bg-[var(--color-paper)] px-2.5 text-xs font-medium text-[var(--color-ink)] transition-colors hover:border-[var(--color-editorial)]/60 focus:border-[var(--color-editorial)] focus:outline-none cursor-pointer"
         >
           {selectable.map((engine) => (
             <option key={engine.id} value={engine.id}>
@@ -114,17 +131,17 @@ export default function HomeActiveStackCard({
         </select>
       </label>
 
-      <div className="flex flex-wrap gap-1.5 border-t border-[var(--color-dust)] border-opacity-20 pt-2.5">
-        <StatusPill label={`OCR · ${ocrLabel}`} onClick={onOpenSettings} />
-        <StatusPill label={`Inpaint · ${inpaintLabel}`} onClick={onOpenSettings} />
-        <StatusPill
-          label={`Layout · ${bubbleLabel}`}
-          onClick={onOpenSettings}
-        />
+      <div className="flex flex-col gap-0.5 border-t border-[var(--color-dust)]/20 pt-2">
+        <PipelineRow label="OCR" value={ocrLabel} onClick={() => onOpenSettings('pipeline')} />
+        <PipelineRow label="Inpaint" value={inpaintLabel} onClick={() => onOpenSettings('pipeline')} />
+        <PipelineRow label="Layout" value={bubbleLabel} onClick={() => onOpenSettings('pipeline')} />
         {colorId !== 'none' ? (
-          <StatusPill label={`Color · ${colorLabel ?? colorId}`} onClick={onOpenSettings} />
+          <PipelineRow
+            label="Color"
+            value={colorLabel ?? colorId}
+            onClick={() => onOpenSettings('pipeline')}
+          />
         ) : null}
-        <StatusPill label={gpuLabel} onClick={onOpenSettings} />
       </div>
     </section>
   );

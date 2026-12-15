@@ -85,6 +85,36 @@ export const DEFAULT_PIPELINE_PRESETS: readonly PipelinePreset[] = [
     bubbleMode: 'neural',
     renderFontPresetId: 'comic',
   },
+  {
+    id: 'mobile-manga',
+    name: 'Mobile Manga',
+    activeEngineId: 'gg-translate',
+    activeInpaintId: 'telea',
+    activeColorId: 'none',
+    activeOcrId: 'v6-manga',
+    bubbleMode: 'heuristic',
+    renderFontPresetId: 'comic',
+  },
+  {
+    id: 'mobile-pro',
+    name: 'Mobile Pro',
+    activeEngineId: 'gg-translate',
+    activeInpaintId: 'aotgan',
+    activeColorId: 'none',
+    activeOcrId: 'v6-manga',
+    bubbleMode: 'neural',
+    renderFontPresetId: 'comic',
+  },
+  {
+    id: 'mobile-local-ai',
+    name: 'Mobile Local AI',
+    activeEngineId: 'gemma3-1b-it-q4f16_1-MLC',
+    activeInpaintId: 'telea',
+    activeColorId: 'none',
+    activeOcrId: 'v6-small',
+    bubbleMode: 'heuristic',
+    renderFontPresetId: 'comic',
+  },
 ];
 
 /**

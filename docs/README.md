@@ -48,6 +48,7 @@ Read in this order:
 | [Content script and media](architecture/content-script-and-media.md) | Media discovery, overlay placement, SPA reversion, screen crop, chapter reader |
 | [Frontend subsystems](architecture/frontend.md) | Popup, content, background, Studio responsibilities and data flow |
 | [Models and runtimes](architecture/models-and-runtimes.md) | Registries, WebGPU/WASM execution, model caching, tensor lifecycle |
+| [Remote GPU protocol](architecture/remote-gpu-protocol.md) | Self-hosted gateway contract, endpoints, errors, Kaggle 2x T4 checklist |
 | [Backend worker](architecture/backend-worker.md) | Cloudflare gateway, OAuth verification, quota, provider waterfall |
 
 ## Architecture decision records

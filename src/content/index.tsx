@@ -46,6 +46,10 @@ import {
   replaceImageWithTranslation,
   toggleImageDisplay,
 } from './imageReplacer';
+import { registerRemoteFallbackToastListener } from './remoteFallbackToast';
+
+// Remote-stage failures surface as non-blocking in-page warnings instead of silent quality drops.
+registerRemoteFallbackToastListener();
 
 // Minimum rendered dimensions prevent controls and thumbnails from entering the pipeline.
 const IMAGE_SCAN_DEBOUNCE_MS = 300;

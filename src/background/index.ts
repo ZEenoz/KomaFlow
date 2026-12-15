@@ -1,7 +1,7 @@
 import { db, cleanupOldJobs, type TranslationJob } from '../db';
 import { respectsFinishedJob } from './finishedJobRecovery';
 import { buildJobWaitBudget } from './jobWaitBudget';
-import type { ProcessJobMessage, PopupState, PreloadActiveEngineMessage, BubbleDetectionMode, HistoryRetentionPeriod } from '../shared/types';
+import type { ProcessJobMessage, PopupState, PreloadActiveEngineMessage, BubbleDetectionMode, HistoryRetentionPeriod, RemoteStageFallbackMessage } from '../shared/types';
 import { DEFAULT_POPUP_STATE } from '../shared/types';
 import { CLOUDFLARE_QUOTA_DEFAULT_ENDPOINT, MAX_BATCH_QUEUE_CAPACITY, RENDER_FONT_MIN_SIZE_RANGE, STORAGE_KEYS } from '../shared/constants';
 import modelsRegistryData from '../shared/models-registry.json';
@@ -16,8 +16,10 @@ import { normalizePipelinePresets } from '../shared/pipelinePresets';
 import { normalizeGlossaryEntries } from '../shared/glossary';
 import { DEFAULT_SFX_POLICY, isSfxPolicyId, type SfxPolicyId } from '../shared/sfx/sfxPolicy';
 import { normalizeDisabledDomains, normalizeSiteRules, isDomainDisabled } from '../shared/siteRules';
+import { isRemoteEngineId, resolveRemoteModel, type RemoteServerConfig } from '../shared/remoteServer';
 import { oAuthManager } from './auth/OAuthManager';
 import { registerReadingCommands } from './readingCommands';
+import { normalizeRemoteServers, validateRemoteServerConnection } from './remoteServerNormalizer';
 
 registerReadingCommands();
 
@@ -160,9 +162,15 @@ export interface JobProgressBudget {
  * Migrates legacy inpainting aliases and rejects removed or unknown tier IDs.
  *
  * @param value - Raw persisted inpainting identifier.
+ * @param servers - Registered remote servers used to resolve remote references.
  * @returns Supported canonical inpainting identifier, or the popup default.
  */
-function normalizeInpaintId(value: unknown): string {
+function normalizeInpaintId(value: unknown, servers: readonly RemoteServerConfig[]): string {
+  if (isRemoteEngineId(value)) {
+    return resolveRemoteModel(servers, 'inpaint', value)
+      ? value
+      : DEFAULT_POPUP_STATE.activeInpaintId;
+  }
   const rawId = typeof value === 'string' ? value : '';
   const canonicalId =
     rawId === 'lama-base' || rawId === 'lama-manga-fast'
@@ -179,10 +187,14 @@ function normalizeInpaintId(value: unknown): string {
  * Normalizes persisted bubble detection modes, including the legacy `neural-mask` alias.
  *
  * @param value - Raw persisted bubble detection mode.
+ * @param servers - Registered remote servers used to resolve remote references.
  * @returns Supported bubble detection mode.
  */
-function normalizeBubbleMode(value: unknown): BubbleDetectionMode {
+function normalizeBubbleMode(value: unknown, servers: readonly RemoteServerConfig[]): BubbleDetectionMode {
   if (value === 'heuristic' || value === 'neural') return value;
+  if (isRemoteEngineId(value)) {
+    return resolveRemoteModel(servers, 'bubble', value) ? value : 'off';
+  }
   // Legacy 'neural-mask' selections behave identically to 'neural' since the YOLO
   // tier unification; normalize at the storage boundary like other legacy values.
   return value === 'neural-mask' ? 'neural' : 'off';
@@ -234,6 +246,9 @@ export function normalizePopupState(popupState: Partial<PopupState> | undefined)
       ...(popupState?.webgpuOverrides ?? {}),
     },
   };
+  // Remote servers are the reference catalog for every remote engine ID below, so they must be
+  // sanitized before any active field, fallback chain entry, or preset is validated.
+  const { servers: remoteServers } = normalizeRemoteServers(completedState.remoteServers);
   const customApis = Array.isArray(completedState.customApis)
     ? completedState.customApis.map(normalizeCustomApiConfig).filter((api): api is NonNullable<typeof api> => Boolean(api))
     : [];
@@ -246,7 +261,14 @@ export function normalizePopupState(popupState: Partial<PopupState> | undefined)
     engineId === 'gg-translate' ||
     (engineId === 'cloudflare-translate' ? Boolean(completedState.userAccount?.signedIn) : false) ||
     webLlmIds.has(engineId) ||
-    customApiIds.has(engineId);
+    customApiIds.has(engineId) ||
+    resolveRemoteModel(remoteServers, 'translate', engineId) !== null;
+  const normalizeOcrId = (value: unknown): string => {
+    if (isRemoteEngineId(value)) {
+      return resolveRemoteModel(remoteServers, 'ocr', value) ? value : DEFAULT_OCR_TIER_ID;
+    }
+    return resolveOcrTier(typeof value === 'string' ? value : undefined);
+  };
 
   const activeEngineId = isSupportedEngine(completedState.activeEngineId)
     ? completedState.activeEngineId
@@ -255,26 +277,26 @@ export function normalizePopupState(popupState: Partial<PopupState> | undefined)
   const fallbackChain = fallbackSource.filter((engineId, index, chain) =>
     engineId !== activeEngineId && isSupportedEngine(engineId) && chain.indexOf(engineId) === index
   );
-  const activeInpaintId = normalizeInpaintId(completedState.activeInpaintId);
+  const activeInpaintId = normalizeInpaintId(completedState.activeInpaintId, remoteServers);
   const rawColorId = completedState.activeColorId;
   const activeColorId = rawColorId && SUPPORTED_COLOR_IDS.has(rawColorId)
     ? rawColorId
     : DEFAULT_POPUP_STATE.activeColorId;
-  const activeOcrId = resolveOcrTier(completedState.activeOcrId);
+  const activeOcrId = normalizeOcrId(completedState.activeOcrId);
   const renderFontPresetId = normalizeRenderFontPresetId(completedState.renderFontPresetId);
-  const bubbleMode = normalizeBubbleMode(completedState.bubbleMode);
+  const bubbleMode = normalizeBubbleMode(completedState.bubbleMode, remoteServers);
   const presets = normalizePipelinePresets(completedState.presets, {
     // Preserve saved Cloud Shared Pool presets across temporary sign-out; HomePresetBar
     // falls back to Google Translate at apply time with a sign-in hint instead of losing the preset.
     normalizeEngineId: (value) => typeof value === 'string' && (value === 'cloudflare-translate' || isSupportedEngine(value))
       ? value
       : DEFAULT_POPUP_STATE.activeEngineId,
-    normalizeInpaintId,
+    normalizeInpaintId: (value) => normalizeInpaintId(value, remoteServers),
     normalizeColorId: (value) => typeof value === 'string' && SUPPORTED_COLOR_IDS.has(value)
       ? value
       : (DEFAULT_POPUP_STATE.activeColorId ?? 'none'),
-    normalizeOcrId: (value) => resolveOcrTier(typeof value === 'string' ? value : undefined),
-    normalizeBubbleMode,
+    normalizeOcrId,
+    normalizeBubbleMode: (value) => normalizeBubbleMode(value, remoteServers),
     normalizeRenderFontPresetId,
   });
   const sfxPolicy: SfxPolicyId = isSfxPolicyId(completedState.sfxPolicy)
@@ -321,6 +343,7 @@ export function normalizePopupState(popupState: Partial<PopupState> | undefined)
     glossaryEntries: normalizeGlossaryEntries(completedState.glossaryEntries),
     disabledDomains: normalizeDisabledDomains(completedState.disabledDomains),
     siteRules: normalizeSiteRules(completedState.siteRules),
+    remoteServers,
     fallbackChain,
     presets,
   };
@@ -394,6 +417,40 @@ chrome.contextMenus.onClicked.addListener(async (info: chrome.contextMenus.OnCli
 // delivered once, to the top frame. The legacy inline listener that also fired here
 // duplicated delivery into every frame (manifest injects with all_frames: true).
 
+/**
+ * Forwards a per-stage remote fallback notice to the owning reader tab and Studio.
+ *
+ * @param payload - Fallback details emitted by the offscreen document.
+ */
+async function forwardRemoteStageFallback(payload: RemoteStageFallbackMessage['payload']): Promise<void> {
+  if (
+    !payload ||
+    typeof payload.stage !== 'string' ||
+    typeof payload.serverName !== 'string' ||
+    typeof payload.reason !== 'string' ||
+    typeof payload.fallbackLabel !== 'string'
+  ) {
+    return;
+  }
+  const forwarded: RemoteStageFallbackMessage = {
+    type: 'REMOTE_STAGE_FALLBACK',
+    source: 'background',
+    event: true,
+    payload,
+  };
+  const job = Number.isInteger(payload.jobId)
+    ? await db.translationJobs.get(payload.jobId as number)
+    : undefined;
+  const tabId = job?.tabId ?? (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id;
+  if (Number.isInteger(tabId)) {
+    await chrome.tabs.sendMessage(tabId as number, forwarded).catch((error) => {
+      console.warn('[Background] Failed to forward REMOTE_STAGE_FALLBACK to tab:', error);
+    });
+  }
+  // runtime.sendMessage reaches open Studio extension pages; content scripts got the tab message above.
+  await chrome.runtime.sendMessage(forwarded).catch(() => {});
+}
+
 // Forward messages from content script or offscreen to popup
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   // Model download and initialization events are the only liveness signal a first-run job has:
@@ -446,6 +503,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return false;
   }
 
+  if (message.type === 'REMOTE_STAGE_FALLBACK' && message.source === 'offscreen' && message.event === true) {
+    forwardRemoteStageFallback(message.payload).catch((error) => {
+      console.error('[Background] Remote stage fallback forwarding failed:', error);
+    });
+    return false;
+  }
+
   if (message.type === 'GET_POPUP_STATE') {
     chrome.storage.local.get(STORAGE_KEYS.POPUP_STATE).then(async (data) => {
       const storedState = data[STORAGE_KEYS.POPUP_STATE] as PopupState | undefined;
@@ -460,6 +524,52 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       sendResponse(DEFAULT_POPUP_STATE);
     });
     return true; // Keep channel open
+  }
+
+  if (message.type === 'VALIDATE_REMOTE_SERVER') {
+    const payload = message.payload ?? {};
+    validateRemoteServerConnection(
+      typeof payload.baseUrl === 'string' ? payload.baseUrl : '',
+      typeof payload.apiKey === 'string' ? payload.apiKey : '',
+    )
+      .then(sendResponse)
+      .catch((error) => sendResponse({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      }));
+    return true;
+  }
+
+  if (message.type === 'REFRESH_REMOTE_SERVER' && typeof message.payload?.serverId === 'string') {
+    (async () => {
+      const data = await chrome.storage.local.get(STORAGE_KEYS.POPUP_STATE);
+      const { state } = normalizePopupState(data[STORAGE_KEYS.POPUP_STATE] as PopupState | undefined);
+      const server = state.remoteServers.find((candidate) => candidate.id === message.payload.serverId);
+      if (!server) {
+        sendResponse({ ok: false, error: 'Remote server not found.' });
+        return;
+      }
+      const result = await validateRemoteServerConnection(server.baseUrl, server.apiKey);
+      if (!result.ok) {
+        sendResponse(result);
+        return;
+      }
+      // Re-normalize after updating the snapshot so references to models that disappeared on the
+      // server are reset immediately instead of waiting for the next popup state read.
+      const refreshed = normalizePopupState({
+        ...state,
+        remoteServers: state.remoteServers.map((candidate) =>
+          candidate.id === server.id
+            ? { ...candidate, capabilities: result.capabilities, capabilitiesFetchedAt: Date.now() }
+            : candidate),
+      }).state;
+      await chrome.storage.local.set({ [STORAGE_KEYS.POPUP_STATE]: refreshed });
+      sendResponse(result);
+    })().catch((error) => {
+      console.error('[Background] Failed to refresh remote server:', error);
+      sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    });
+    return true;
   }
 
   if (message.type === 'GET_JOB_IMAGE' && Number.isInteger(message.payload?.jobId)) {

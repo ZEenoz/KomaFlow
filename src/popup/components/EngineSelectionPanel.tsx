@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { Download, ChevronDown, ChevronRight, Plus, Search, Check, Bold, Italic, AlignLeft, AlignCenter, AlignRight, Trash2 } from 'lucide-react';
-import type { PopupState } from '../../shared/types';
+import type { BubbleDetectionMode, PopupState } from '../../shared/types';
 import AddApiForm from './AddApiForm';
 import MiniSearch from 'minisearch';
 import { formatVramEstimate } from '../../shared/utils/formatVramEstimate';
@@ -19,6 +19,11 @@ import {
 import HelpTooltip from './HelpTooltip';
 import { BUBBLE_MODE_OPTIONS } from '../../shared/bubbleModes';
 import { RENDER_FONT_MIN_SIZE_RANGE } from '../../shared/constants';
+import {
+  formatRemoteEngineId,
+  type RemoteServerConfig,
+  type RemoteStageKind,
+} from '../../shared/remoteServer';
 
 export { RECOMMENDED_TRANSLATION_MODELS } from '../../shared/engineOrdering';
 export { BUBBLE_MODE_OPTIONS, type BubbleModeOption } from '../../shared/bubbleModes';
@@ -37,15 +42,87 @@ interface DeleteAcknowledgement {
 interface EngineSelectionPanelProps {
   state: PopupState;
   updateState: (updates: Partial<PopupState>) => void;
+  /** Limits which subset of controls renders (used by the Settings left rail). */
+  section?: 'all' | 'engines' | 'font';
 }
 
 export interface Engine {
   id: string;
   name: string;
-  type: 'local' | 'api' | 'custom';
+  type: 'local' | 'api' | 'custom' | 'remote';
   isDownloaded?: boolean;
   hardware?: 'CPU' | 'WebGPU';
   vramEstimate?: string;
+}
+
+/**
+ * Flattens one stage's advertised models into always-ready dropdown rows.
+ *
+ * @param servers - Registered remote servers and their capability snapshots.
+ * @param stage - Pipeline stage whose remote models should be listed.
+ * @returns Engine rows whose IDs use the canonical `remote:<server>:<model>` form.
+ */
+function remoteEngineOptions(
+  servers: readonly RemoteServerConfig[] | undefined,
+  stage: RemoteStageKind,
+): Engine[] {
+  const options: Engine[] = [];
+  for (const server of servers ?? []) {
+    for (const model of server.capabilities?.[stage] ?? []) {
+      try {
+        options.push({
+          id: formatRemoteEngineId(server.id, model.id),
+          name: `${model.name} · ${server.name}`,
+          type: 'remote',
+          isDownloaded: true,
+        });
+      } catch (error) {
+        console.warn('[EngineSelectionPanel] Skipped malformed remote engine reference:', error);
+      }
+    }
+  }
+  return options;
+}
+
+interface RemoteEngineGroupProps {
+  engines: readonly Engine[];
+  activeId: string;
+  onSelect: (engineId: string) => void;
+}
+
+/**
+ * Renders one "Remote GPU" dropdown group with always-ready rows and no download/delete actions.
+ *
+ * @param props - Remote rows, the current selection, and the selection callback.
+ * @returns The grouped remote engine rows, or nothing when no remote stage model exists.
+ */
+function RemoteEngineGroup({ engines, activeId, onSelect }: RemoteEngineGroupProps) {
+  if (engines.length === 0) return null;
+  return (
+    <div className="mt-1 border-t border-[var(--color-dust)] pt-1">
+      <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-[var(--color-muted)]">
+        Remote GPU
+      </div>
+      {engines.map((engine) => {
+        const isActive = activeId === engine.id;
+        return (
+          <button
+            key={engine.id}
+            type="button"
+            onClick={() => onSelect(engine.id)}
+            className={`w-full flex items-center justify-between p-2 text-left rounded-sm transition-colors ${
+              isActive
+                ? 'bg-[var(--color-vellum)] text-[var(--color-editorial)] font-semibold cursor-pointer'
+                : 'hover:bg-[var(--color-vellum)] cursor-pointer'
+            }`}
+          >
+            <span className="truncate pr-2 text-sm">{engine.name}</span>
+            {isActive ? <Check size={14} className="text-[var(--color-editorial)]" /> : null}
+          </button>
+        );
+      })}
+    </div>
+  );
 }
 
 /**
@@ -70,7 +147,11 @@ export function orderChangedCatalog(engines: readonly Engine[], defaultId: strin
   );
 }
 
-export default function EngineSelectionPanel({ state, updateState }: EngineSelectionPanelProps) {
+export default function EngineSelectionPanel({
+  state,
+  updateState,
+  section = 'all',
+}: EngineSelectionPanelProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [isOpenInpaint, setIsOpenInpaint] = useState(false);
   const [isOpenColor, setIsOpenColor] = useState(false);
@@ -455,6 +536,31 @@ export default function EngineSelectionPanel({ state, updateState }: EngineSelec
     customApiIds.current = currentIds;
   }, [baseEngines, state.customApis]);
 
+  const remoteTranslationEngines = useMemo(
+    () => remoteEngineOptions(state.remoteServers, 'translate'),
+    [state.remoteServers],
+  );
+  const remoteInpaintEngines = useMemo(
+    () => remoteEngineOptions(state.remoteServers, 'inpaint'),
+    [state.remoteServers],
+  );
+  const remoteOcrEngines = useMemo(
+    () => remoteEngineOptions(state.remoteServers, 'ocr'),
+    [state.remoteServers],
+  );
+  const remoteBubbleEngines = useMemo(
+    () => remoteEngineOptions(state.remoteServers, 'bubble'),
+    [state.remoteServers],
+  );
+  const allInpaintEngines = useMemo(
+    () => [...inpaintBaseEngines, ...remoteInpaintEngines],
+    [inpaintBaseEngines, remoteInpaintEngines],
+  );
+  const allOcrEngines = useMemo(
+    () => [...ocrBaseEngines, ...remoteOcrEngines],
+    [ocrBaseEngines, remoteOcrEngines],
+  );
+
   const allEngines = useMemo(() => {
     let custom: Engine[] = (state.customApis || []).map(api => ({
       id: api.id,
@@ -463,14 +569,14 @@ export default function EngineSelectionPanel({ state, updateState }: EngineSelec
       isDownloaded: true
     }));
     
-    let combined = [...baseEngines, ...custom];
+    let combined = [...baseEngines, ...custom, ...remoteTranslationEngines];
     
     if (state.webgpuSupported === false) {
       combined = combined.filter(e => e.hardware !== 'WebGPU');
     }
     
     return orderChangedCatalog(combined, 'gg-translate');
-  }, [baseEngines, state.customApis, state.webgpuSupported, translationOrder]);
+  }, [baseEngines, state.customApis, state.webgpuSupported, translationOrder, remoteTranslationEngines]);
 
   const miniSearch = useMemo(() => {
     if (allEngines.length === 0) return null;
@@ -485,11 +591,19 @@ export default function EngineSelectionPanel({ state, updateState }: EngineSelec
 
   const displayedEngines = useMemo(() => {
     if (!searchQuery.trim() || !miniSearch) {
-      return allEngines.slice(0, 100);
+      return allEngines.filter((engine) => engine.type !== 'remote').slice(0, 100);
     }
     const results = miniSearch.search(searchQuery);
-    return results.slice(0, 100) as unknown as Engine[];
+    return (results.slice(0, 100) as unknown as Engine[])
+      .filter((engine) => engine.type !== 'remote');
   }, [searchQuery, miniSearch, allEngines]);
+
+  const visibleRemoteTranslationEngines = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    return query
+      ? remoteTranslationEngines.filter((engine) => engine.name.toLowerCase().includes(query))
+      : remoteTranslationEngines;
+  }, [searchQuery, remoteTranslationEngines]);
 
   const activeEngine = allEngines.find((engine) => engine.id === state.activeEngineId && !(engine.type === 'local' && !engine.isDownloaded))
     || allEngines.find((engine) => engine.id === 'gg-translate')
@@ -497,8 +611,13 @@ export default function EngineSelectionPanel({ state, updateState }: EngineSelec
     || { name: 'Loading...', id: '' };
   const activeRenderFontPresetId = normalizeRenderFontPresetId(state.renderFontPresetId);
 
+  const showEngines = section !== 'font';
+  const showFont = section !== 'engines';
+
   return (
     <div className="flex flex-col gap-3">
+      {showEngines ? (
+        <>
       {/* Translation Engine Selector */}
       <div className="flex flex-col gap-1.5">
         <div className="flex items-center gap-1.5 mb-1">
@@ -697,11 +816,20 @@ export default function EngineSelectionPanel({ state, updateState }: EngineSelec
                           )}
                         </div>
                       );
-                    }) : (
+                    }) : visibleRemoteTranslationEngines.length === 0 ? (
                       <div className="p-4 text-center text-sm text-[var(--color-muted)]">
                         No models found
                       </div>
-                    )}
+                    ) : null}
+                    <RemoteEngineGroup
+                      engines={visibleRemoteTranslationEngines}
+                      activeId={state.activeEngineId}
+                      onSelect={(engineId) => {
+                        updateState({ activeEngineId: engineId });
+                        setIsOpen(false);
+                        setSearchQuery('');
+                      }}
+                    />
                   </div>
                   
                   <div className="border-t border-[var(--color-dust)] p-1 bg-[var(--color-vellum)]">
@@ -746,7 +874,7 @@ export default function EngineSelectionPanel({ state, updateState }: EngineSelec
           <h2 className="text-sm font-medium">Image Cleaning Engine</h2>
           <HelpTooltip
             size="md"
-            content="Select inpainting engine for text removal. Higher tiers like LaMa & AOT-GAN provide seamless results."
+            content="Select inpainting engine for text removal. Higher tiers like LaMa & AOT-GAN provide clean background reconstruction."
           />
         </div>
 
@@ -756,7 +884,7 @@ export default function EngineSelectionPanel({ state, updateState }: EngineSelec
             className="w-full flex items-center justify-between p-3 bg-[var(--color-vellum)] border border-[var(--color-dust)] rounded-md hover:border-[var(--color-ink)] transition-colors cursor-pointer"
           >
             <span className="font-medium truncate pr-2">
-              {inpaintBaseEngines.find((engine) => engine.id === state.activeInpaintId && engine.isDownloaded)?.name
+              {allInpaintEngines.find((engine) => engine.id === state.activeInpaintId && engine.isDownloaded)?.name
                 || inpaintBaseEngines.find((engine) => engine.id === 'simple')?.name
                 || 'Loading...'}
             </span>
@@ -836,6 +964,14 @@ export default function EngineSelectionPanel({ state, updateState }: EngineSelec
                     </button>
                   );
                 })}
+                <RemoteEngineGroup
+                  engines={remoteInpaintEngines}
+                  activeId={state.activeInpaintId}
+                  onSelect={(engineId) => {
+                    updateState({ activeInpaintId: engineId });
+                    setIsOpenInpaint(false);
+                  }}
+                />
               </div>
             </div>
           )}
@@ -956,7 +1092,7 @@ export default function EngineSelectionPanel({ state, updateState }: EngineSelec
             className="w-full flex items-center justify-between p-3 bg-[var(--color-vellum)] border border-[var(--color-dust)] rounded-md hover:border-[var(--color-ink)] transition-colors cursor-pointer"
           >
             <span className="font-medium truncate pr-2">
-              {ocrBaseEngines.find((engine) => engine.id === (state.activeOcrId || DEFAULT_OCR_TIER_ID) && engine.isDownloaded)?.name
+              {allOcrEngines.find((engine) => engine.id === (state.activeOcrId || DEFAULT_OCR_TIER_ID) && engine.isDownloaded)?.name
                 || ocrBaseEngines.find((engine) => engine.id === DEFAULT_OCR_TIER_ID)?.name
                 || 'Loading...'}
             </span>
@@ -1038,6 +1174,14 @@ export default function EngineSelectionPanel({ state, updateState }: EngineSelec
                     </button>
                   );
                 })}
+                <RemoteEngineGroup
+                  engines={remoteOcrEngines}
+                  activeId={state.activeOcrId || DEFAULT_OCR_TIER_ID}
+                  onSelect={(engineId) => {
+                    updateState({ activeOcrId: engineId });
+                    setIsOpenOcr(false);
+                  }}
+                />
               </div>
             </div>
           )}
@@ -1047,6 +1191,7 @@ export default function EngineSelectionPanel({ state, updateState }: EngineSelec
       {/* Layout & Bubble Fit Selector */}
       {(() => {
         const activeBubbleMode = state.bubbleMode ?? 'off';
+        const activeRemoteBubble = remoteBubbleEngines.find((engine) => engine.id === activeBubbleMode);
 
         return (
           <div className="flex flex-col gap-1.5">
@@ -1066,7 +1211,9 @@ export default function EngineSelectionPanel({ state, updateState }: EngineSelec
                 className="w-full flex items-center justify-between p-3 bg-[var(--color-vellum)] border border-[var(--color-dust)] rounded-md hover:border-[var(--color-ink)] transition-colors cursor-pointer"
               >
                 <span className="font-medium truncate pr-2">
-                  {activeBubbleMode === 'neural' && isNeuralDownloaded
+                  {activeRemoteBubble
+                    ? activeRemoteBubble.name
+                    : activeBubbleMode === 'neural' && isNeuralDownloaded
                     ? 'YOLO (AI)'
                     : activeBubbleMode === 'heuristic'
                       ? 'Heuristic'
@@ -1157,6 +1304,14 @@ export default function EngineSelectionPanel({ state, updateState }: EngineSelec
                         </button>
                       );
                     })}
+                    <RemoteEngineGroup
+                      engines={remoteBubbleEngines}
+                      activeId={activeBubbleMode}
+                      onSelect={(engineId) => {
+                        updateState({ bubbleMode: engineId as BubbleDetectionMode });
+                        setIsOpenBubbleMode(false);
+                      }}
+                    />
                   </div>
                 </div>
               )}
@@ -1164,8 +1319,11 @@ export default function EngineSelectionPanel({ state, updateState }: EngineSelec
           </div>
         );
       })()}
+        </>
+      ) : null}
 
       {/* Render Font Selector */}
+      {showFont ? (
       <div className="flex flex-col gap-1.5">
         <div className="flex items-center gap-1.5 mb-1">
           <h2 className="text-sm font-medium">Render Font</h2>
@@ -1328,6 +1486,7 @@ export default function EngineSelectionPanel({ state, updateState }: EngineSelec
           )}
         </div>
       </div>
+      ) : null}
     </div>
   );
 }

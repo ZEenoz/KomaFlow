@@ -5,6 +5,7 @@ import { DEFAULT_SFX_POLICY, type SfxPolicyId } from './sfx/sfxPolicy';
 import { RENDER_FONT_MIN_SIZE_RANGE } from './constants';
 import { DEFAULT_OCR_TIER_ID } from './ocrTiers';
 import { createDefaultPipelinePresets, type PipelinePreset } from './pipelinePresets';
+import type { RemoteEngineId, RemoteServerConfig, RemoteStageKind } from './remoteServer';
 
 export type { PipelinePreset } from './pipelinePresets';
 export type MessageType = 
@@ -26,6 +27,9 @@ export type MessageType =
   | 'GET_MODEL_STATUSES'   // Popup -> Background -> Offscreen
   | 'CHECK_WEBGPU_SUPPORT' // Popup -> Background -> Offscreen
   | 'PRELOAD_ACTIVE_ENGINE' // Background -> Offscreen
+  | 'VALIDATE_REMOTE_SERVER' // Popup -> Background (validate a URL/key and fetch capabilities)
+  | 'REFRESH_REMOTE_SERVER' // Popup -> Background (re-fetch capabilities for a saved server)
+  | 'REMOTE_STAGE_FALLBACK' // Offscreen -> Background -> Content/Studio (per-stage fallback notice)
   | 'START_AREA_SELECTION' // Popup/Background -> Content
   | 'CAPTURE_VISIBLE_TAB' // Content -> Background
   | 'TRANSLATE_CAPTURED_IMAGE' // Content -> Background
@@ -225,6 +229,53 @@ export interface PreloadActiveEngineMessage {
   type: 'PRELOAD_ACTIVE_ENGINE';
 }
 
+/** Popup request asking background to validate a remote server and fetch its capabilities. */
+export interface ValidateRemoteServerMessage extends RuntimeMessageRoute {
+  /** Message discriminator. */
+  type: 'VALIDATE_REMOTE_SERVER';
+  /** Connection fields entered in the add/edit server form. */
+  payload: {
+    /** Base URL as entered by the user; background validates and normalizes it. */
+    baseUrl: string;
+    /** Bearer token; an empty string is valid for a server that needs no authentication. */
+    apiKey: string;
+  };
+}
+
+/** Popup request asking background to refresh one saved server's capability snapshot. */
+export interface RefreshRemoteServerMessage extends RuntimeMessageRoute {
+  /** Message discriminator. */
+  type: 'REFRESH_REMOTE_SERVER';
+  /** Refresh target. */
+  payload: {
+    /** Stable ID of the saved server to refresh. */
+    serverId: string;
+  };
+}
+
+/** Non-blocking runtime event reporting that one remote stage fell back to a local engine. */
+export interface RemoteStageFallbackMessage extends RuntimeMessageRoute {
+  /** Message discriminator. */
+  type: 'REMOTE_STAGE_FALLBACK';
+  /** Emitting context; background re-emits the event for content and Studio listeners. */
+  source: 'offscreen' | 'background';
+  /** Marks the message as a notification rather than a request. */
+  event: true;
+  /** Fallback details rendered by the reader or Studio notice. */
+  payload: {
+    /** Job whose stage fell back, when the event belongs to a page job. */
+    jobId?: number;
+    /** Pipeline stage that failed remotely. */
+    stage: RemoteStageKind;
+    /** Display name of the server that failed. */
+    serverName: string;
+    /** Short reason such as an HTTP status or timeout description. */
+    reason: string;
+    /** Human-readable local engine that handled the stage instead. */
+    fallbackLabel: string;
+  };
+}
+
 export interface CustomApiConfig {
   id: string;
   provider: 'openai' | 'openai-compatible' | 'gemini' | 'claude';
@@ -256,7 +307,8 @@ import type { RenderFontPresetId } from './renderFontPresets';
 import type { GlossaryEntry } from './glossary';
 import type { ColorTierId } from './colorTiers';
 
-export type BubbleDetectionMode = 'off' | 'heuristic' | 'neural';
+/** Bubble/layout mode: a built-in local mode or a model advertised by a remote server. */
+export type BubbleDetectionMode = 'off' | 'heuristic' | 'neural' | RemoteEngineId;
 export type HistoryRetentionPeriod = '1day' | '1week' | '1month' | 'never';
 
 /** Custom CSS image selector rule for tricky or non-standard manga reader sites. */
@@ -296,6 +348,8 @@ export interface PopupState {
   siteRules: SiteSelectorRule[];
   fallbackChain: string[];
   customApis: CustomApiConfig[];
+  /** User-registered Remote GPU servers and their last capability snapshots. */
+  remoteServers: RemoteServerConfig[];
   webgpuSupported: boolean | null;
   webgpuMaster: boolean;
   webgpuOverrides: {
@@ -338,6 +392,7 @@ export const DEFAULT_POPUP_STATE: PopupState = {
   siteRules: [],
   fallbackChain: [],
   customApis: [],
+  remoteServers: [],
   webgpuSupported: null,
   webgpuMaster: true,
   webgpuOverrides: {

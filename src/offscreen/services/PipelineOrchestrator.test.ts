@@ -6,6 +6,9 @@ import { createCanvas, Canvas } from 'canvas';
 import { resolveRenderFontFamily } from '../../shared/renderFontPresets';
 import * as canvasTypesetting from '../utils/canvasTypesetting';
 import * as textColorDetection from '../utils/textColorDetection';
+import type { RemoteServerConfig } from '../../shared/remoteServer';
+import { RemotePageSession } from './RemotePageSession';
+import { RemoteServerError } from './RemoteServerClient';
 
 
 /**
@@ -128,6 +131,14 @@ vi.mock('./InpaintCacheManager', () => ({
   InpaintCacheManager: { isModelCached: vi.fn().mockResolvedValue(true) },
 }));
 
+const ocrCacheMock = vi.hoisted(() => ({
+  isModelCached: vi.fn().mockResolvedValue(false),
+}));
+
+vi.mock('./OcrCacheManager', () => ({
+  OcrCacheManager: ocrCacheMock,
+}));
+
 vi.mock('./InpaintManager', () => {
   return {
     InpaintManager: class {
@@ -162,9 +173,80 @@ global.FileReader = class {
   }
 } as any;
 
+const REMOTE_OCR_ID = 'remote:rsrv_1:ocr-1';
+const REMOTE_INPAINT_ID = 'remote:rsrv_1:inpaint-1';
+
+/**
+ * Builds one registered Remote GPU server with a model for every vision stage.
+ *
+ * @param fallbackToLocal - Whether the server opts into zero-download local fallback.
+ * @param localFallbacks - Optional per-stage fallback overrides.
+ * @param identity - Optional server ID and nickname for multi-server jobs.
+ * @returns A complete server snapshot.
+ */
+const remoteServer = (
+  fallbackToLocal: boolean,
+  localFallbacks?: RemoteServerConfig['localFallbacks'],
+  identity: { id: string; name: string } = { id: 'rsrv_1', name: 'Kaggle' },
+): RemoteServerConfig => ({
+  id: identity.id,
+  name: identity.name,
+  baseUrl: 'https://gpu.example.test',
+  apiKey: '',
+  fallbackToLocal,
+  localFallbacks,
+  capabilities: {
+    protocolVersion: 1,
+    serverName: identity.name,
+    ocr: [{ id: 'ocr-1', name: 'Remote OCR' }],
+    bubble: [{ id: 'bubble-1', name: 'Remote Layout' }],
+    inpaint: [{ id: 'inpaint-1', name: 'Remote Inpaint' }],
+    translate: [{ id: 'translate-1', name: 'Remote Translate' }],
+  },
+  capabilitiesFetchedAt: 0,
+});
+
+/**
+ * Answers the popup-state request and captures fallback notices sent to the background.
+ *
+ * @param state - Popup state returned to the offscreen document.
+ * @returns Notices emitted through `REMOTE_STAGE_FALLBACK`.
+ */
+const mockPopupStateAndNotices = (state: Record<string, unknown>): Record<string, any>[] => {
+  const notices: Record<string, any>[] = [];
+  vi.spyOn(chrome.runtime, 'sendMessage').mockImplementation(((message: any, callback?: any) => {
+    if (message?.type === 'REMOTE_STAGE_FALLBACK') {
+      notices.push(message.payload);
+      return Promise.resolve();
+    }
+    callback?.(state);
+    return Promise.resolve();
+  }) as any);
+  return notices;
+};
+
+const remoteInpaintError = (): RemoteServerError =>
+  new RemoteServerError('Kaggle inpaint failed with HTTP 502: bad gateway', {
+    code: 'UPSTREAM_UNAVAILABLE',
+    serverName: 'Kaggle',
+    httpStatus: 502,
+  });
+
+const remoteOcrError = (): RemoteServerError =>
+  new RemoteServerError('Kaggle OCR failed with HTTP 502: bad gateway', {
+    code: 'UPSTREAM_UNAVAILABLE',
+    serverName: 'Kaggle',
+    httpStatus: 502,
+  });
+
 describe('PipelineOrchestrator', () => {
+  let disposeSpy: any;
+
   beforeEach(() => {
     vi.clearAllMocks();
+    ocrCacheMock.isModelCached.mockReset();
+    ocrCacheMock.isModelCached.mockResolvedValue(false);
+    disposeSpy = vi.spyOn(RemotePageSession.prototype, 'dispose');
     vi.mocked(global.createImageBitmap).mockImplementation(() => Promise.resolve(createCanvas(100, 100)) as any);
     withOwnership({
       texts: ['こんにちは', '世界'],
@@ -243,6 +325,7 @@ describe('PipelineOrchestrator', () => {
       expect.any(Object),
       expect.any(Function),
       expect.objectContaining({ partitionLines: expect.any(Function) }),
+      expect.anything(),
     );
     blobSpy.mockRestore();
   });
@@ -290,6 +373,7 @@ describe('PipelineOrchestrator', () => {
       'simple',
       undefined,
       expect.any(Function),
+      expect.anything(),
     );
     blobSpy.mockRestore();
   });
@@ -1104,6 +1188,467 @@ describe('PipelineOrchestrator', () => {
     await expect(pipelineOrchestrator.runPipeline(jobId)).rejects.toThrow('Cannot reach Custom API');
     expect(eraseSpy).not.toHaveBeenCalled();
 
+    blobSpy.mockRestore();
+  });
+
+  it('passes a per-job remote context to OCR and inpaint, then disposes the page session', async () => {
+    const jobId = 2400;
+    ((db.images as any).first as any).mockResolvedValue({
+      id: 24, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+    });
+    mockPopupStateAndNotices({
+      activeOcrId: REMOTE_OCR_ID,
+      activeInpaintId: REMOTE_INPAINT_ID,
+      activeColorId: 'none',
+      activeEngineId: 'gg-translate',
+      bubbleMode: 'off',
+      targetLang: 'en',
+      remoteServers: [remoteServer(true)],
+    });
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer')
+      .mockResolvedValue(new ArrayBuffer(8));
+
+    await pipelineOrchestrator.runPipeline(jobId);
+
+    const ocrCall = processImageMock.mock.calls.at(-1)!;
+    expect(ocrCall[5]).toMatchObject({
+      servers: [expect.objectContaining({ id: 'rsrv_1' })],
+      session: expect.any(RemotePageSession),
+    });
+    const eraseCall = (pipelineOrchestrator.getInpaintManager().eraseText as any).mock.calls.at(-1)!;
+    expect(eraseCall[5]).toBe(ocrCall[5]);
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+
+    blobSpy.mockRestore();
+  });
+
+  it('omits the cached page session from inpaint after colorization changes the base image', async () => {
+    const jobId = 2410;
+    ((db.images as any).first as any).mockResolvedValue({
+      id: 241, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+    });
+    mockPopupStateAndNotices({
+      activeOcrId: REMOTE_OCR_ID,
+      activeInpaintId: REMOTE_INPAINT_ID,
+      activeColorId: 'manga-colorization-v2',
+      activeEngineId: 'gg-translate',
+      bubbleMode: 'off',
+      targetLang: 'en',
+      remoteServers: [remoteServer(true)],
+    });
+    const colorTierSpy = vi.spyOn(pipelineOrchestrator as any, 'resolveInstalledColorTier')
+      .mockResolvedValue('manga-colorization-v2');
+    const colorizedBuffer = new ArrayBuffer(999);
+    vi.spyOn(pipelineOrchestrator.getColorManager(), 'colorize')
+      .mockResolvedValue(colorizedBuffer);
+    const eraseText = vi.fn().mockResolvedValue(new ArrayBuffer(123));
+    pipelineOrchestrator.getInpaintManager().eraseText = eraseText;
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer')
+      .mockResolvedValue(new ArrayBuffer(8));
+
+    await pipelineOrchestrator.runPipeline(jobId);
+
+    const ocrContext = processImageMock.mock.calls.at(-1)![5] as {
+      servers: unknown;
+      session?: unknown;
+    };
+    const inpaintContext = eraseText.mock.calls.at(-1)![5] as {
+      servers: unknown;
+      session?: unknown;
+    };
+    expect(eraseText.mock.calls.at(-1)![0]).toBe(colorizedBuffer);
+    expect(ocrContext.session).toBeInstanceOf(RemotePageSession);
+    expect(inpaintContext.session).toBeUndefined();
+    expect(inpaintContext.servers).toBe(ocrContext.servers);
+
+    colorTierSpy.mockRestore();
+    blobSpy.mockRestore();
+  });
+
+  it('aborts a job when remote inpaint fails and the server is fail-loud', async () => {
+    const jobId = 2500;
+    ((db.images as any).first as any).mockResolvedValue({
+      id: 25, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+    });
+    const notices = mockPopupStateAndNotices({
+      activeOcrId: 'v6-small',
+      activeInpaintId: REMOTE_INPAINT_ID,
+      activeColorId: 'none',
+      activeEngineId: 'gg-translate',
+      bubbleMode: 'off',
+      targetLang: 'en',
+      remoteServers: [remoteServer(false)],
+    });
+    const error = remoteInpaintError();
+    const eraseText = vi.fn().mockRejectedValueOnce(error);
+    pipelineOrchestrator.getInpaintManager().eraseText = eraseText;
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer')
+      .mockResolvedValue(new ArrayBuffer(8));
+
+    await expect(pipelineOrchestrator.runPipeline(jobId)).rejects.toBe(error);
+
+    expect(notices).toHaveLength(0);
+    expect(eraseText).toHaveBeenCalledTimes(1);
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(db.images.update).not.toHaveBeenCalled();
+
+    blobSpy.mockRestore();
+  });
+
+  it('notifies and retries only inpainting locally when the server allows fallback', async () => {
+    const jobId = 2600;
+    ((db.images as any).first as any).mockResolvedValue({
+      id: 26, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+    });
+    const notices = mockPopupStateAndNotices({
+      activeOcrId: 'v6-small',
+      activeInpaintId: REMOTE_INPAINT_ID,
+      activeColorId: 'none',
+      activeEngineId: 'gg-translate',
+      bubbleMode: 'off',
+      targetLang: 'en',
+      remoteServers: [remoteServer(true)],
+    });
+    const eraseText = vi.fn()
+      .mockRejectedValueOnce(remoteInpaintError())
+      .mockResolvedValueOnce(new ArrayBuffer(123));
+    pipelineOrchestrator.getInpaintManager().eraseText = eraseText;
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer')
+      .mockResolvedValue(new ArrayBuffer(8));
+
+    await pipelineOrchestrator.runPipeline(jobId);
+
+    expect(eraseText).toHaveBeenCalledTimes(2);
+    expect(eraseText.mock.calls[0][2]).toBe(REMOTE_INPAINT_ID);
+    expect(eraseText.mock.calls[1][2]).toBe('telea');
+    expect(notices).toContainEqual(expect.objectContaining({
+      jobId,
+      stage: 'inpaint',
+      serverName: 'Kaggle',
+      fallbackLabel: 'telea',
+    }));
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(db.translationJobs.update).toHaveBeenCalledWith(
+      jobId,
+      expect.objectContaining({ status: 'completed', inpaintTier: 'telea' }),
+    );
+
+    blobSpy.mockRestore();
+  });
+
+  it('aborts a job when remote inpaint throws a non-RemoteServerError and the server is fail-loud', async () => {
+    const jobId = 2510;
+    ((db.images as any).first as any).mockResolvedValue({
+      id: 251, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+    });
+    const notices = mockPopupStateAndNotices({
+      activeOcrId: 'v6-small',
+      activeInpaintId: REMOTE_INPAINT_ID,
+      activeColorId: 'none',
+      activeEngineId: 'gg-translate',
+      bubbleMode: 'off',
+      targetLang: 'en',
+      remoteServers: [remoteServer(false)],
+    });
+    // A composite failure surfaces as a DOM/TypeError, not a RemoteServerError. The remote policy
+    // must still decide: fail-loud means abort, never silently deliver the source page.
+    const error = new TypeError('compositeInpaintPatches could not draw the patch');
+    const eraseText = vi.fn().mockRejectedValueOnce(error);
+    pipelineOrchestrator.getInpaintManager().eraseText = eraseText;
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer')
+      .mockResolvedValue(new ArrayBuffer(8));
+
+    await expect(pipelineOrchestrator.runPipeline(jobId)).rejects.toBe(error);
+
+    expect(notices).toHaveLength(0);
+    expect(eraseText).toHaveBeenCalledTimes(1);
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(db.images.update).not.toHaveBeenCalled();
+
+    blobSpy.mockRestore();
+  });
+
+  it('retries remote inpaint locally after a non-RemoteServerError when fallback is enabled', async () => {
+    const jobId = 2610;
+    ((db.images as any).first as any).mockResolvedValue({
+      id: 261, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+    });
+    const notices = mockPopupStateAndNotices({
+      activeOcrId: 'v6-small',
+      activeInpaintId: REMOTE_INPAINT_ID,
+      activeColorId: 'none',
+      activeEngineId: 'gg-translate',
+      bubbleMode: 'off',
+      targetLang: 'en',
+      remoteServers: [remoteServer(true)],
+    });
+    const eraseText = vi.fn()
+      .mockRejectedValueOnce(new TypeError('compositeInpaintPatches could not draw the patch'))
+      .mockResolvedValueOnce(new ArrayBuffer(123));
+    pipelineOrchestrator.getInpaintManager().eraseText = eraseText;
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer')
+      .mockResolvedValue(new ArrayBuffer(8));
+
+    await pipelineOrchestrator.runPipeline(jobId);
+
+    expect(eraseText).toHaveBeenCalledTimes(2);
+    expect(eraseText.mock.calls[0][2]).toBe(REMOTE_INPAINT_ID);
+    expect(eraseText.mock.calls[1][2]).toBe('telea');
+    expect(notices).toContainEqual(expect.objectContaining({
+      jobId,
+      stage: 'inpaint',
+      serverName: 'Kaggle',
+      fallbackLabel: 'telea',
+      reason: 'compositeInpaintPatches could not draw the patch',
+    }));
+    expect(db.translationJobs.update).toHaveBeenCalledWith(
+      jobId,
+      expect.objectContaining({ status: 'completed' }),
+    );
+
+    blobSpy.mockRestore();
+  });
+
+  it('aborts a job when remote OCR fails and the server is fail-loud', async () => {
+    const jobId = 2700;
+    ((db.images as any).first as any).mockResolvedValue({
+      id: 27, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+    });
+    const notices = mockPopupStateAndNotices({
+      activeOcrId: REMOTE_OCR_ID,
+      activeInpaintId: 'none',
+      activeColorId: 'none',
+      bubbleMode: 'off',
+      targetLang: 'en',
+      remoteServers: [remoteServer(false)],
+    });
+    const error = remoteOcrError();
+    processImageMock.mockRejectedValueOnce(error);
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer')
+      .mockResolvedValue(new ArrayBuffer(8));
+
+    await expect(pipelineOrchestrator.runPipeline(jobId)).rejects.toBe(error);
+
+    expect(notices).toHaveLength(0);
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(db.images.update).not.toHaveBeenCalled();
+
+    blobSpy.mockRestore();
+  });
+
+  it('fails loudly when remote OCR falls back but no local OCR model is cached', async () => {
+    const jobId = 2800;
+    ((db.images as any).first as any).mockResolvedValue({
+      id: 28, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+    });
+    const notices = mockPopupStateAndNotices({
+      activeOcrId: REMOTE_OCR_ID,
+      activeInpaintId: 'none',
+      activeColorId: 'none',
+      bubbleMode: 'off',
+      targetLang: 'en',
+      remoteServers: [remoteServer(true)],
+    });
+    processImageMock.mockRejectedValueOnce(remoteOcrError());
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer')
+      .mockResolvedValue(new ArrayBuffer(8));
+
+    await expect(pipelineOrchestrator.runPipeline(jobId)).rejects.toThrow(
+      'Remote OCR failed and no local OCR model is cached.',
+    );
+
+    expect(notices).toHaveLength(0);
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(db.images.update).not.toHaveBeenCalled();
+
+    blobSpy.mockRestore();
+  });
+
+  it('notifies and retries OCR with a cached local tier when fallback is enabled', async () => {
+    const jobId = 2900;
+    ((db.images as any).first as any).mockResolvedValue({
+      id: 29, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+    });
+    const notices = mockPopupStateAndNotices({
+      activeOcrId: REMOTE_OCR_ID,
+      activeInpaintId: 'none',
+      activeColorId: 'none',
+      bubbleMode: 'off',
+      targetLang: 'en',
+      remoteServers: [remoteServer(true)],
+    });
+    ocrCacheMock.isModelCached.mockImplementation(async (tierId: string) => tierId === 'v6-tiny');
+    processImageMock.mockRejectedValueOnce(remoteOcrError());
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer')
+      .mockResolvedValue(new ArrayBuffer(8));
+
+    await pipelineOrchestrator.runPipeline(jobId);
+
+    expect(processImageMock).toHaveBeenNthCalledWith(
+      1,
+      expect.any(ArrayBuffer),
+      REMOTE_OCR_ID,
+      expect.any(Object),
+      expect.any(Function),
+      undefined,
+      expect.anything(),
+    );
+    expect(processImageMock).toHaveBeenNthCalledWith(
+      2,
+      expect.any(ArrayBuffer),
+      'v6-tiny',
+      expect.any(Object),
+      expect.any(Function),
+      undefined,
+      expect.anything(),
+    );
+    expect(notices).toContainEqual(expect.objectContaining({
+      jobId,
+      stage: 'ocr',
+      serverName: 'Kaggle',
+      fallbackLabel: 'v6-tiny',
+    }));
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(db.translationJobs.update).toHaveBeenCalledWith(
+      jobId,
+      expect.objectContaining({ status: 'completed', ocrEngineId: 'v6-tiny' }),
+    );
+
+    blobSpy.mockRestore();
+  });
+
+  it('rethrows a fail-loud bubble failure instead of retrying OCR on another server', async () => {
+    const jobId = 2710;
+    ((db.images as any).first as any).mockResolvedValue({
+      id: 271, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+    });
+    ((db.translationJobs as any).get as any).mockResolvedValue({ jobId, status: 'processing' });
+    const notices = mockPopupStateAndNotices({
+      activeOcrId: REMOTE_OCR_ID,
+      activeInpaintId: 'none',
+      activeColorId: 'none',
+      activeEngineId: 'gg-translate',
+      bubbleMode: 'remote:rsrv_2:bubble-1',
+      targetLang: 'en',
+      remoteServers: [
+        remoteServer(true),
+        remoteServer(false, undefined, { id: 'rsrv_2', name: 'Kaggle Layout' }),
+      ],
+    });
+    const bubbleError = new RemoteServerError('Kaggle Layout bubble detection failed', {
+      code: 'UPSTREAM_UNAVAILABLE',
+      serverName: 'Kaggle Layout',
+      httpStatus: 502,
+    });
+    const acquireEngine = vi
+      .spyOn(pipelineOrchestrator.getBubbleManager(), 'acquireEngine')
+      .mockRejectedValue(bubbleError);
+    // Balloon ownership runs inside the OCR stage, so this is the path a bubble failure takes.
+    processImageMock.mockImplementationOnce(async (
+      _buffer: ArrayBuffer,
+      _tier: string,
+      _context: unknown,
+      _onInitialization: unknown,
+      options?: { partitionLines?: (lines: any[]) => Promise<number[]> },
+    ) => {
+      await options?.partitionLines?.([{
+        box: { x: 10, y: 10, w: 100, h: 50 },
+        polygon: [
+          { x: 10, y: 10 }, { x: 110, y: 10 },
+          { x: 110, y: 60 }, { x: 10, y: 60 },
+        ],
+        text: 'こんにちは',
+        score: 1,
+        fontSize: 16,
+        direction: 'h',
+      }]);
+      return { texts: [], boxes: [], polygons: [] };
+    });
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer')
+      .mockResolvedValue(new ArrayBuffer(8));
+
+    await expect(pipelineOrchestrator.runPipeline(jobId)).rejects.toMatchObject({
+      name: 'RemoteStageFailLoudError',
+      stage: 'bubble',
+      cause: bubbleError,
+    });
+
+    // The bubble error is not an OCR failure: no OCR fallback notice and no second OCR attempt.
+    expect(notices).toHaveLength(0);
+    expect(processImageMock).toHaveBeenCalledTimes(1);
+    expect(db.images.update).not.toHaveBeenCalled();
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+
+    acquireEngine.mockRestore();
+    blobSpy.mockRestore();
+  });
+
+  it('retries remote OCR locally when a fail-loud bubble server targets another server', async () => {
+    const jobId = 2910;
+    ((db.images as any).first as any).mockResolvedValue({
+      id: 291, jobId, rawImageBlob: new Blob(['fake image data'], { type: 'image/png' }),
+    });
+    ((db.translationJobs as any).get as any).mockResolvedValue({ jobId, status: 'processing' });
+    const notices = mockPopupStateAndNotices({
+      activeOcrId: REMOTE_OCR_ID,
+      activeInpaintId: 'none',
+      activeColorId: 'none',
+      activeEngineId: 'gg-translate',
+      bubbleMode: 'remote:rsrv_2:bubble-1',
+      targetLang: 'en',
+      remoteServers: [
+        remoteServer(true),
+        remoteServer(false, undefined, { id: 'rsrv_2', name: 'Kaggle Layout' }),
+      ],
+    });
+    ocrCacheMock.isModelCached.mockImplementation(async (tierId: string) => tierId === 'v6-tiny');
+    processImageMock.mockRejectedValueOnce(remoteOcrError());
+    // The retry succeeds, so the fail-loud bubble server never raises and must not disable OCR's
+    // own local fallback just because it belongs to a different server.
+    const acquireEngine = vi
+      .spyOn(pipelineOrchestrator.getBubbleManager(), 'acquireEngine')
+      .mockResolvedValue({
+        engine: {
+          acquireGeometry: vi.fn().mockResolvedValue({
+            tier: 'heuristic',
+            pageWidth: 100,
+            pageHeight: 100,
+            proposals: [null, null],
+            carriers: [
+              { x: 10, y: 10, w: 100, h: 50 },
+              { x: 10, y: 70, w: 100, h: 50 },
+            ],
+            shapes: [undefined, undefined],
+          }),
+        } as any,
+        release: vi.fn(),
+      });
+    const blobSpy = vi.spyOn(pipelineOrchestrator as any, 'blobToArrayBuffer')
+      .mockResolvedValue(new ArrayBuffer(8));
+
+    await pipelineOrchestrator.runPipeline(jobId);
+
+    expect(processImageMock).toHaveBeenNthCalledWith(
+      2,
+      expect.any(ArrayBuffer),
+      'v6-tiny',
+      expect.any(Object),
+      expect.any(Function),
+      expect.objectContaining({ partitionLines: expect.any(Function) }),
+      expect.anything(),
+    );
+    expect(notices).toContainEqual(expect.objectContaining({
+      jobId,
+      stage: 'ocr',
+      serverName: 'Kaggle',
+      fallbackLabel: 'v6-tiny',
+    }));
+    expect(db.translationJobs.update).toHaveBeenCalledWith(
+      jobId,
+      expect.objectContaining({ status: 'completed', ocrEngineId: 'v6-tiny' }),
+    );
+
+    acquireEngine.mockRestore();
     blobSpy.mockRestore();
   });
 });

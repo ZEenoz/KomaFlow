@@ -21,7 +21,62 @@ vi.hoisted(() => {
 import type { PopupState } from '../shared/types';
 import { DEFAULT_POPUP_STATE } from '../shared/types';
 import { DEFAULT_PIPELINE_PRESETS, MAX_PIPELINE_PRESETS, MAX_PRESET_NAME_LENGTH } from '../shared/pipelinePresets';
+import type { RemoteServerConfig } from '../shared/remoteServer';
 import { normalizePopupState } from './index';
+import { normalizeRemoteServers, validateRemoteServerConnection } from './remoteServerNormalizer';
+
+const remoteServer: RemoteServerConfig = {
+  id: 'rsrv_kaggle',
+  name: 'Kaggle 2x T4',
+  baseUrl: 'https://gpu.example.test',
+  apiKey: 'test-key',
+  fallbackToLocal: true,
+  localFallbacks: {
+    ocr: 'auto-cached',
+    bubble: 'heuristic',
+    inpaint: 'telea',
+    translate: 'gg-translate',
+  },
+  capabilities: {
+    protocolVersion: 1,
+    serverName: 'Kaggle Gateway',
+    gpuSummary: '2x Tesla T4',
+    supportsPageCache: true,
+    maxImageMegapixels: 25,
+    maxImageEdgePx: 32768,
+    pageCacheTtlSec: 120,
+    ocr: [{ id: 'v6-manga', name: 'PaddleOCR v6 Manga', tag: 'CUDA' }],
+    bubble: [{ id: 'yolo11n', name: 'YOLO11n' }],
+    inpaint: [{ id: 'lama-manga', name: 'LaMa Manga' }],
+    translate: [
+      { id: 'gemma4:26b', name: 'Gemma 4 26B', outputMode: 'json-schema', contextSize: 8192 },
+      { id: 'gemma4:12b', name: 'Gemma 4 12B' },
+    ],
+  },
+  capabilitiesFetchedAt: 1_700_000_000_000,
+};
+
+const remoteFullState: PopupState = {
+  ...DEFAULT_POPUP_STATE,
+  activeEngineId: 'remote:rsrv_kaggle:gemma4:26b',
+  activeInpaintId: 'remote:rsrv_kaggle:lama-manga',
+  activeOcrId: 'remote:rsrv_kaggle:v6-manga',
+  bubbleMode: 'remote:rsrv_kaggle:yolo11n',
+  fallbackChain: ['remote:rsrv_kaggle:gemma4:12b'],
+  remoteServers: [remoteServer],
+  presets: [
+    {
+      id: 'remote-full',
+      name: 'Remote Full',
+      activeEngineId: 'remote:rsrv_kaggle:gemma4:26b',
+      activeInpaintId: 'remote:rsrv_kaggle:lama-manga',
+      activeColorId: 'none',
+      activeOcrId: 'remote:rsrv_kaggle:v6-manga',
+      bubbleMode: 'remote:rsrv_kaggle:yolo11n',
+      renderFontPresetId: 'comic',
+    },
+  ],
+};
 
 describe('normalizePopupState', () => {
   it('normalizes missing or invalid renderFontPresetId to standard and flags changed', () => {
@@ -334,5 +389,99 @@ describe('normalizePopupState', () => {
     const rerun = normalizePopupState(chromeOrdered);
     expect(rerun.changed).toBe(false);
     expect(rerun.state).toEqual(normalized);
+  });
+
+  it('accepts valid remote references across every stage, fallback chain, and preset', () => {
+    const result = normalizePopupState(remoteFullState);
+
+    expect(result.changed).toBe(false);
+    expect(result.state.remoteServers).toEqual([remoteServer]);
+    expect(result.state.activeEngineId).toBe('remote:rsrv_kaggle:gemma4:26b');
+    expect(result.state.activeOcrId).toBe('remote:rsrv_kaggle:v6-manga');
+    expect(result.state.activeInpaintId).toBe('remote:rsrv_kaggle:lama-manga');
+    expect(result.state.bubbleMode).toBe('remote:rsrv_kaggle:yolo11n');
+    expect(result.state.fallbackChain).toEqual(['remote:rsrv_kaggle:gemma4:12b']);
+    expect(result.state.presets?.[0]).toEqual(remoteFullState.presets?.[0]);
+  });
+
+  it('resets orphaned remote references when a server is deleted', () => {
+    const result = normalizePopupState({ ...remoteFullState, remoteServers: [] });
+
+    expect(result.changed).toBe(true);
+    expect(result.state.activeEngineId).toBe(DEFAULT_POPUP_STATE.activeEngineId);
+    expect(result.state.activeOcrId).toBe(DEFAULT_POPUP_STATE.activeOcrId);
+    expect(result.state.activeInpaintId).toBe(DEFAULT_POPUP_STATE.activeInpaintId);
+    expect(result.state.bubbleMode).toBe('off');
+    expect(result.state.fallbackChain).toEqual([]);
+    expect(result.state.presets?.[0]).toMatchObject({
+      activeEngineId: DEFAULT_POPUP_STATE.activeEngineId,
+      activeOcrId: DEFAULT_POPUP_STATE.activeOcrId,
+      activeInpaintId: DEFAULT_POPUP_STATE.activeInpaintId,
+      bubbleMode: 'off',
+    });
+  });
+
+  it('resets only the stage whose remote model disappeared on refresh', () => {
+    const refreshedServer: RemoteServerConfig = {
+      ...remoteServer,
+      capabilities: { ...remoteServer.capabilities, ocr: [] },
+    };
+    const result = normalizePopupState({ ...remoteFullState, remoteServers: [refreshedServer] });
+
+    expect(result.changed).toBe(true);
+    expect(result.state.activeOcrId).toBe(DEFAULT_POPUP_STATE.activeOcrId);
+    expect(result.state.activeInpaintId).toBe('remote:rsrv_kaggle:lama-manga');
+    expect(result.state.bubbleMode).toBe('remote:rsrv_kaggle:yolo11n');
+    expect(result.state.activeEngineId).toBe('remote:rsrv_kaggle:gemma4:26b');
+  });
+
+  it('sanitizes invalid localFallbacks to zero-download safe defaults', () => {
+    const normalized = normalizeRemoteServers([
+      {
+        ...remoteServer,
+        localFallbacks: {
+          ocr: 'removed-tier',
+          bubble: 'neural',
+          inpaint: 'remote:rsrv_kaggle:lama-manga',
+          translate: 'remote:rsrv_kaggle:gemma4:26b',
+        },
+      },
+    ]);
+
+    expect(normalized.changed).toBe(true);
+    expect(normalized.servers[0].localFallbacks).toEqual({
+      ocr: 'auto-cached',
+      bubble: 'heuristic',
+      inpaint: 'telea',
+      translate: 'gg-translate',
+    });
+  });
+
+  it('reports actionable errors for incompatible, unauthorized, and unreachable servers', async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+      protocolVersion: 2,
+      serverName: 'Future Gateway',
+      ocr: [],
+      bubble: [],
+      inpaint: [],
+      translate: [],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    const incompatible = await validateRemoteServerConnection('https://gpu.example.test', 'key', fetchMock);
+    expect(incompatible.ok).toBe(false);
+    if (!incompatible.ok) expect(incompatible.error).toMatch(/protocol/i);
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+      error: { code: 'UNAUTHORIZED', message: 'Invalid token' },
+    }), { status: 401, headers: { 'Content-Type': 'application/json' } }));
+    const unauthorized = await validateRemoteServerConnection('https://gpu.example.test', 'wrong', fetchMock);
+    expect(unauthorized.ok).toBe(false);
+    if (!unauthorized.ok) expect(unauthorized.error).toMatch(/401|API key/i);
+
+    fetchMock.mockRejectedValueOnce(new TypeError('fetch failed'));
+    const unreachable = await validateRemoteServerConnection('https://offline.example.test', 'key', fetchMock);
+    expect(unreachable.ok).toBe(false);
+    if (!unreachable.ok) expect(unreachable.error).toMatch(/Could not reach/i);
   });
 });

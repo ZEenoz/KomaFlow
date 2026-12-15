@@ -19,6 +19,14 @@ import type { BubbleEngineOptions, BubbleGeometry, IBubbleEngine } from '../engi
 import type { ImagePatchData } from '../engines/bubble/HeuristicBubbleExtractor';
 import type { PreparedPageLine } from '../engines/ocr/BaseOcrEngine';
 import type { BubbleDetectionMode, PopupState } from '../../shared/types';
+import { isRemoteEngineId, resolveRemoteModel } from '../../shared/remoteServer';
+import { RemoteStageFailLoudError } from './RemoteStageError';
+import {
+  emitRemoteStageFallback,
+  resolveSafeLocalBubbleFallback,
+} from './RemoteFallbackResolver';
+
+export { RemoteStageFailLoudError };
 
 /** Bucket id for lines that belong to no balloon; they may merge with each other only. */
 export const FREE_TEXT_BUCKET = -1;
@@ -105,8 +113,10 @@ export interface PageBubbleOwnershipInput {
    *
    * Injected rather than importing a manager: the reader and Studio pass their `BubbleManager`,
    * and the Node test flows pass a direct engine lease, so all of them run the same policy.
+   *
+   * @param mode - Tier to lease; omitted keeps the page's configured {@link bubbleMode}.
    */
-  acquireEngine: () => Promise<BubbleEngineLease>;
+  acquireEngine: (mode?: BubbleDetectionMode) => Promise<BubbleEngineLease>;
   /** Page canvas the tier detects on. */
   canvas: OffscreenCanvas | HTMLCanvasElement | null;
   /**
@@ -122,6 +132,8 @@ export interface PageBubbleOwnershipInput {
   pageHeight: number;
   /** Active bubble tier. */
   bubbleMode: BubbleDetectionMode;
+  /** Background job this page belongs to, forwarded with any fallback notice. */
+  jobId?: number;
   /** Current settings, for GPU preference and tier options. */
   popupState: PopupState | undefined;
   /** Resolves per-engine GPU preference and other tier options. */
@@ -167,10 +179,14 @@ export function createPageBubbleOwnership(input: PageBubbleOwnershipInput): Page
    * Runs the tier's geometry once for the prepared lines.
    *
    * @param boxes - Prepared line boxes, in merge input order.
+   * @param mode - Tier to run, defaulting to the page's configured mode.
    * @returns Per-line geometry, or undefined when the tier produced none.
    */
-  const detect = async (boxes: BoxRect[]): Promise<BubbleGeometry | undefined> => {
-    const { engine, release } = await input.acquireEngine();
+  const detect = async (
+    boxes: BoxRect[],
+    mode: BubbleDetectionMode = input.bubbleMode,
+  ): Promise<BubbleGeometry | undefined> => {
+    const { engine, release } = await input.acquireEngine(mode);
     try {
       const active: IBubbleEngine | null = engine;
       if (!active || !input.canvas) return undefined;
@@ -185,6 +201,41 @@ export function createPageBubbleOwnership(input: PageBubbleOwnershipInput): Page
     } finally {
       release();
     }
+  };
+
+  /**
+   * Applies the remote-bubble failure policy.
+   *
+   * A remote tier that fails must never degrade silently: it either re-throws so the page aborts,
+   * or, when the server opted in, announces the notice and returns the built-in tier to retry.
+   *
+   * @param error - Value thrown while acquiring or running the bubble tier.
+   * @returns The zero-download local mode to retry, or `undefined` for a local-tier failure that
+   *   keeps the legacy free-text degradation.
+   * @throws {@link RemoteStageFailLoudError} wrapping the original error when the remote server did
+   *   not opt into a local fallback.
+   */
+  const resolveFallbackMode = (error: unknown): 'heuristic' | 'off' | undefined => {
+    if (!isRemoteEngineId(input.bubbleMode)) return undefined;
+
+    const server = resolveRemoteModel(
+      input.popupState?.remoteServers ?? [],
+      'bubble',
+      input.bubbleMode,
+    )?.server;
+    if (!server || !server.fallbackToLocal) {
+      throw new RemoteStageFailLoudError('bubble', error, server?.name);
+    }
+
+    const fallbackMode = resolveSafeLocalBubbleFallback(server);
+    emitRemoteStageFallback({
+      jobId: input.jobId,
+      stage: 'bubble',
+      serverName: server.name,
+      reason: error instanceof Error ? error.message : String(error),
+      fallbackLabel: fallbackMode === 'off' ? 'Local Off' : 'Local Heuristic',
+    });
+    return fallbackMode;
   };
 
   return {
@@ -203,9 +254,15 @@ export function createPageBubbleOwnership(input: PageBubbleOwnershipInput): Page
       try {
         lineGeometry = await detect(boxes);
       } catch (err) {
-        // A tier that cannot run must degrade to the legacy single-bucket behaviour, never block OCR.
-        console.warn('[PageBubbleOwnership] Balloon detection failed; merging the whole page as free text:', err);
-        lineGeometry = undefined;
+        const fallbackMode = resolveFallbackMode(err);
+        if (fallbackMode) {
+          lineGeometry = await detect(boxes, fallbackMode);
+        } else {
+          // A local tier that cannot run degrades to the legacy single-bucket behaviour, never
+          // blocks OCR. Remote failures take the fail-loud or notified-fallback path above.
+          console.warn('[PageBubbleOwnership] Balloon detection failed; merging the whole page as free text:', err);
+          lineGeometry = undefined;
+        }
       }
       if (!lineGeometry) {
         lineBuckets = lines.map(() => FREE_TEXT_BUCKET);

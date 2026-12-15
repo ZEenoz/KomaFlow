@@ -16,6 +16,8 @@ import { createPageBubbleOwnership, type PageBubbleOwnership } from './PageBubbl
 import { analyzePageText } from './PageTextAnalysis';
 import { DEFAULT_SFX_POLICY, isPreservedArtwork, resolveSfxPolicyStrategy } from '../../shared/sfx/sfxPolicy';
 import type { BoxRect } from '../utils/bubbleExpansion';
+import { isRemoteEngineId } from '../../shared/remoteServer';
+import type { RemoteEngineContext } from './RemoteEngineContext';
 
 // Preserve Studio's minimum editable text-handle dimensions.
 const MIN_TEXT_OBJECT_SIZE = 20;
@@ -147,6 +149,9 @@ export async function runStudioOcr(
 ): Promise<StudioOcrResponse> {
   const imageBuffer = await readPatch(payload.imagePatchBase64);
   const popupState = await dependencies.getPopupState();
+  // Remote engine references are resolved by the managers, so Studio forwards the registered
+  // server snapshots with every stage call instead of constructing transport endpoints itself.
+  const remoteContext: RemoteEngineContext = { servers: popupState.remoteServers ?? [] };
 
   // Balloon ownership is resolved per raw line inside the OCR stage, before merging, so the
   // detection canvas must exist first. Studio uses the same ownership service as the reader.
@@ -164,7 +169,8 @@ export async function runStudioOcr(
         patchBitmap.close();
       }
       ownership = createPageBubbleOwnership({
-        acquireEngine: () => dependencies.getBubbleManager!().acquireEngine(bubbleMode, popupState),
+        acquireEngine: (mode = bubbleMode) =>
+          dependencies.getBubbleManager!().acquireEngine(mode, popupState, undefined, remoteContext),
         canvas: safeCanvas.canvas as any,
         // ImagePatchData contract: a real pixel buffer, not the 2D context — passing the ctx made
         // heuristic carrier extraction throw on the missing .data buffer and silently skip layout.
@@ -189,6 +195,7 @@ export async function runStudioOcr(
       pageHeight: payload.height,
     },
     ownership,
+    remoteContext,
   });
   const result = analysis.ocrResult;
   const regions = normalizeRegions(result);
@@ -258,9 +265,11 @@ export async function runStudioOcr(
       ? await readPatch(payload.backgroundPatchBase64)
       : imageBuffer;
     const inpaintTier = payload.inpaintEngineId || popupState.activeInpaintId || 'lama-manga';
-    if (!INPAINT_TIERS.includes(inpaintTier)) throw new Error(`Studio OCR received unknown inpaint tier: ${inpaintTier}.`);
+    if (!INPAINT_TIERS.includes(inpaintTier) && !isRemoteEngineId(inpaintTier)) {
+      throw new Error(`Studio OCR received unknown inpaint tier: ${inpaintTier}.`);
+    }
     const cleanedBuffer = await dependencies.getInpaintManager().eraseText(
-      backgroundBuffer, maskPolygons, inpaintTier as InpaintTier,
+      backgroundBuffer, maskPolygons, inpaintTier as InpaintTier, undefined, undefined, remoteContext,
     );
     inpaintedPatchBase64 = await dependencies.blobToBase64(new Blob([cleanedBuffer], { type: 'image/png' }));
   }

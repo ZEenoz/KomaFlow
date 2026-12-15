@@ -8,7 +8,8 @@ import type {
 } from './BaseBubbleEngine';
 import { finalizeBubbleGeometry } from './bubbleGeometry';
 import { NeuralBubbleDetector } from './NeuralBubbleDetector';
-import { HeuristicBubbleExtractor, type BubbleShapeEvidence, type ImagePatchData } from './HeuristicBubbleExtractor';
+import type { BubbleShapeEvidence, ImagePatchData } from './HeuristicBubbleExtractor';
+import { buildNeuralBubbleShapes } from './neuralGeometryHelper';
 
 /**
  * Production and visual harness intentionally share the same neural association threshold:
@@ -80,82 +81,8 @@ export class NeuralBubbleEngine implements IBubbleEngine {
       return { bubbles, scores };
     }
 
-    // Process AI masks for each text box in neural mode
-    const shapes: (BubbleShapeEvidence | undefined)[] = new Array(textBoxes.length).fill(undefined);
-    const imgW = canvas.width;
-    const imgH = canvas.height;
-
-    for (let i = 0; i < textBoxes.length; i++) {
-      const textBox = textBoxes[i];
-      const matchedIdx = NeuralBubbleDetector.matchBubbleIndex(textBox, bubbles);
-      if (matchedIdx === -1) continue;
-
-      const item = items[matchedIdx];
-      if (!item || !item.protoMask) continue;
-
-      const { mask, pw, ph, px1, py1 } = item.protoMask;
-      const minX = Math.round(px1 * (imgW / 256));
-      const minY = Math.round(py1 * (imgH / 256));
-      const origPatchW = Math.max(1, Math.round(pw * (imgW / 256)));
-      const origPatchH = Math.max(1, Math.round(ph * (imgH / 256)));
-
-      const scaleX = pw / origPatchW;
-      const scaleY = ph / origPatchH;
-
-      const textCenterX = Math.max(0, Math.min(pw - 1, Math.round((textBox.x + textBox.w / 2 - minX) * scaleX)));
-      const textCenterY = Math.max(0, Math.min(ph - 1, Math.round((textBox.y + textBox.h / 2 - minY) * scaleY)));
-
-      const avgScale = (scaleX + scaleY) / 2;
-      const rErode = Math.max(3, Math.round(14 * avgScale));
-
-      const severed = HeuristicBubbleExtractor.severTailOnBinaryMask(
-        mask,
-        pw,
-        ph,
-        textCenterX,
-        textCenterY,
-        rErode,
-        origPatchW,
-        origPatchH,
-        minX,
-        minY,
-        scaleX,
-        scaleY,
-        false
-      );
-
-      if (severed) {
-        shapes[i] = {
-          x: minX,
-          y: minY,
-          scale: avgScale,
-          scaleX,
-          scaleY,
-          width: pw,
-          height: ph,
-          interior: mask,
-          observedInterior: mask,
-          eroded: severed.eroded,
-          carrierBox: severed.carrier,
-          isSeveredCarrier: true,
-        };
-      } else {
-        shapes[i] = {
-          x: minX,
-          y: minY,
-          scale: avgScale,
-          scaleX,
-          scaleY,
-          width: pw,
-          height: ph,
-          interior: mask,
-          observedInterior: mask,
-          eroded: mask,
-          carrierBox: bubbles[matchedIdx],
-          isSeveredCarrier: false,
-        };
-      }
-    }
+    // Decode per-text-box prototype masks into native-resolution shape evidence.
+    const shapes = buildNeuralBubbleShapes(bubbles, items, textBoxes, canvas.width, canvas.height);
 
     return { bubbles, scores, shapes };
   }

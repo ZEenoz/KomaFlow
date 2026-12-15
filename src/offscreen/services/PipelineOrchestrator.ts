@@ -3,6 +3,7 @@ import type { TypesetMode } from '../../shared/constants';
 import { DEFAULT_SFX_POLICY, isPreservedArtwork, resolveSfxPolicyStrategy } from '../../shared/sfx/sfxPolicy';
 import { isPipelineAuditEnabled, logPipelineAudit } from './pipelineAudit';
 import type { PopupState, ModelInitializationStage, JobLanguages } from '../../shared/types';
+import { isRemoteEngineId, resolveRemoteModel } from '../../shared/remoteServer';
 import { OcrManager, type InitializationLifecycleCallback, type OcrTier } from './OcrManager';
 import { DEFAULT_OCR_TIER_ID } from '../../shared/ocrTiers';
 import { TranslationManager, translationManager as defaultTranslationManager, returnedPageUntranslated } from './TranslationManager';
@@ -21,6 +22,7 @@ import { isBubbleGpuAvailable, isColorGpuAvailable } from '../../shared/utils/ha
 import { BubbleManager, bubbleManager as defaultBubbleManager } from './BubbleManager';
 import { createPageBubbleOwnership } from './PageBubbleOwnership';
 import { analyzePageText } from './PageTextAnalysis';
+import type { PageTextAnalysisRemoteFallback } from './PageTextAnalysis';
 import { resolveBubbleLayoutsDetailed, type BubbleGeometry } from './BubbleLayoutService';
 import { loadHyphenationLanguage } from '../utils/hyphenation';
 import type { ColorTierId } from '../../shared/colorTiers';
@@ -28,6 +30,14 @@ import { ColorManager } from './ColorManager';
 import { ColorCacheManager } from './ColorCacheManager';
 import { colorRegistry } from '../engines/color/colorRegistry';
 import type { ColorEngineOptions } from '../engines/color/BaseColorEngine';
+import type { RemoteEndpointConfig } from './RemoteServerClient';
+import { RemotePageSession } from './RemotePageSession';
+import { resolveRemoteEndpoint, type RemoteEngineContext } from './RemoteEngineContext';
+import {
+  emitRemoteStageFallback,
+  resolveSafeLocalInpaintFallback,
+  resolveSafeLocalOcrFallback,
+} from './RemoteFallbackResolver';
 
 /**
  * Writes a completed status only if the background has not already failed the job.
@@ -113,6 +123,10 @@ export class PipelineOrchestrator {
    * @returns A built-in or fully installed inpaint tier that will not trigger an implicit download.
    */
   private async resolveInstalledInpaintTier(requestedTier: string): Promise<InpaintTier> {
+    // A remote reference is resolved against the server snapshot by InpaintManager; treating it as
+    // a local registry miss here would silently rewrite the user's remote selection to Simple Fill.
+    if (isRemoteEngineId(requestedTier)) return requestedTier;
+
     const canonicalTier = requestedTier === 'aot' ? 'aotgan' : requestedTier;
     const registryEntry = inpaintRegistry[canonicalTier];
     if (!registryEntry) return canonicalTier as InpaintTier;
@@ -239,6 +253,7 @@ export class PipelineOrchestrator {
     };
 
     let sourceBitmap: ImageBitmap | null = null;
+    let remoteSession: RemotePageSession | undefined;
 
     try {
       console.log(`[PipelineOrchestrator] Starting pipeline for Job ID: ${jobId}`);
@@ -257,6 +272,7 @@ export class PipelineOrchestrator {
       });
       const requestedInpaintTier = popupState?.activeInpaintId || 'none';
       const inpaintTier = await this.resolveInstalledInpaintTier(requestedInpaintTier);
+      let effectiveInpaintTier = inpaintTier;
       const requestedColorTier = (popupState?.activeColorId as ColorTierId) || 'none';
       const colorTier = await this.resolveInstalledColorTier(requestedColorTier);
       // The language pair travels with the job: reading it back from popup state alone meant a lost
@@ -273,7 +289,7 @@ export class PipelineOrchestrator {
         `[PipelineOrchestrator] Job ${jobId} language ${sourceLang} → ${targetLang} (engine: ${popupState?.activeEngineId ?? 'unset'}, pair from ${queuedLanguages.targetLang ? 'job' : 'popup'})`
       );
       const hyphenationPromise = loadHyphenationLanguage(targetLang);
-      const ocrTier: OcrTier = popupState?.activeOcrId || DEFAULT_OCR_TIER_ID;
+      let activeOcrTier: OcrTier = popupState?.activeOcrId || DEFAULT_OCR_TIER_ID;
       const resolvedFontFamily = resolveRenderFontFamily(popupState?.renderFontPresetId);
       const renderFontBold = popupState?.renderFontBold === true;
       const renderFontItalic = popupState?.renderFontItalic === true;
@@ -341,11 +357,41 @@ export class PipelineOrchestrator {
       if (bubbleMode === 'off') {
         void this.services.bubbleManager.destroy();
       }
+
+      // 2.7 One page session per job lets remote OCR, bubble, and inpaint share a single upload.
+      // It is created only for jobs that actually target a remote vision stage, and `finally`
+      // disposes any cached page even when a stage fails.
+      const remoteServers = popupState?.remoteServers ?? [];
+      const remoteEndpoints = [
+        resolveRemoteEndpoint(remoteServers, 'ocr', activeOcrTier),
+        resolveRemoteEndpoint(remoteServers, 'bubble', bubbleMode),
+        resolveRemoteEndpoint(remoteServers, 'inpaint', inpaintTier),
+      ].filter((endpoint): endpoint is RemoteEndpointConfig => endpoint !== null);
+      if (remoteEndpoints.length > 0 && rawWidth > 0 && rawHeight > 0) {
+        remoteSession = new RemotePageSession({
+          endpoints: remoteEndpoints,
+          visionEngineIds: { ocr: activeOcrTier, bubble: bubbleMode, inpaint: inpaintTier },
+          image: imageBuffer,
+          width: rawWidth,
+          height: rawHeight,
+        });
+      }
+      const remoteContext: RemoteEngineContext = {
+        servers: remoteServers,
+        session: remoteSession,
+      };
+
       // Legacy CJK/RTL rendering does not honor fixed bubble rectangles.
       const supportsBubbleLayout = (LANGUAGE_ORIENTATION_PRESETS[targetLang.toLowerCase().trim()] ?? 'h') === 'h';
       const ownership = bubbleMode !== 'off' && supportsBubbleLayout && rawCanvas && rawCtx
         ? createPageBubbleOwnership({
-            acquireEngine: () => this.services.bubbleManager.acquireEngine(bubbleMode, popupState, makeLifecycle('bubble', bubbleMode)),
+            acquireEngine: (mode = bubbleMode) =>
+              this.services.bubbleManager.acquireEngine(
+                mode,
+                popupState,
+                makeLifecycle('bubble', mode),
+                remoteContext,
+              ),
             canvas: rawCanvas,
             // Supplied lazily: pages with at most one raw line never run the
             // bubble tier, and an eager copy retains a full-page ImageData for nothing.
@@ -353,6 +399,7 @@ export class PipelineOrchestrator {
             pageWidth: rawWidth,
             pageHeight: rawHeight,
             bubbleMode,
+            jobId,
             popupState,
             resolveOptions: (state) => ({ preferGpu: state ? isBubbleGpuAvailable(state) : false }),
           })
@@ -361,12 +408,27 @@ export class PipelineOrchestrator {
 
       // 3. OCR Detection. OcrManager owns lazy model initialization and cache lifecycle.
       const ocrStart = import.meta.env.DEV ? performance.now() : 0;
-      console.log(`[PipelineOrchestrator] Running OCR with ${ocrTier}...`);
+      console.log(`[PipelineOrchestrator] Running OCR with ${activeOcrTier}...`);
+      const ocrRemoteServer = isRemoteEngineId(activeOcrTier)
+        ? resolveRemoteModel(remoteServers, 'ocr', activeOcrTier)?.server
+        : undefined;
+      const inpaintRemoteServer = isRemoteEngineId(inpaintTier)
+        ? resolveRemoteModel(remoteServers, 'inpaint', inpaintTier)?.server
+        : undefined;
+      // OCR retries locally only when its own server opted in. A fail-loud bubble error is tagged
+      // with its stage, so `analyzePageText` re-throws it instead of treating it as an OCR failure.
+      const remoteOcrFallback: PageTextAnalysisRemoteFallback | undefined =
+        ocrRemoteServer?.fallbackToLocal === true
+          ? {
+              resolveOcrTier: async () => resolveSafeLocalOcrFallback(ocrRemoteServer),
+              notify: (notice) => emitRemoteStageFallback({ jobId, ...notice }),
+            }
+          : undefined;
       // Shared prefix with Studio: OCR (ownership-gated) then region geometry projection.
       const analysis = await analyzePageText({
         ocrManager: this.services.ocrManager,
         imageBuffer,
-        ocrTier,
+        ocrTier: activeOcrTier,
         ocrContext: {
           sourceLang: sourceLang !== 'auto' ? sourceLang : undefined,
           pageWidth,
@@ -374,8 +436,11 @@ export class PipelineOrchestrator {
           sfxPolicy: popupState?.sfxPolicy,
         },
         ownership,
-        onOcrLifecycle: makeLifecycle('ocr', ocrTier),
+        onOcrLifecycle: makeLifecycle('ocr', activeOcrTier),
+        remoteContext,
+        remoteFallback: remoteOcrFallback,
       });
+      activeOcrTier = analysis.ocrTier;
       const ocrResult = analysis.ocrResult;
       if (import.meta.env.DEV) {
         const ocrDuration = (performance.now() - ocrStart).toFixed(2);
@@ -530,16 +595,56 @@ export class PipelineOrchestrator {
           return Promise.resolve(sourceImage);
         }
 
+        // Colorization replaces the page the session uploaded; a cached grayscale imageId would
+        // make the remote inpaint erase text on the pre-colorization art and composite that back.
+        const stageRemoteContext: RemoteEngineContext =
+          sourceImage === imageBuffer
+            ? remoteContext
+            : { servers: remoteContext.servers };
         console.log(`[PipelineOrchestrator] Running inpainting on colorized/raw image (tier: ${inpaintTier})...`);
         return this.services.inpaintManager
-          .eraseText(sourceImage, inpaintPolygons, inpaintTier as InpaintTier, ocrResult.maskRawCanvas, makeLifecycle('inpaint', inpaintTier))
+          .eraseText(
+            sourceImage,
+            inpaintPolygons,
+            inpaintTier as InpaintTier,
+            ocrResult.maskRawCanvas,
+            makeLifecycle('inpaint', inpaintTier),
+            stageRemoteContext,
+          )
           .then((r) => {
             if (import.meta.env.DEV) {
               console.log(`[PipelineOrchestrator] Inpaint branch (${inpaintTier}) finished in ${(performance.now() - stage2Start).toFixed(2)}ms.`);
             }
             return r;
           })
-          .catch((err) => {
+          .catch(async (err) => {
+            if (isRemoteEngineId(inpaintTier)) {
+              if (!inpaintRemoteServer?.fallbackToLocal) throw err;
+
+              const fallbackTier = await resolveSafeLocalInpaintFallback(inpaintRemoteServer);
+              emitRemoteStageFallback({
+                jobId,
+                stage: 'inpaint',
+                serverName: inpaintRemoteServer.name,
+                reason: err instanceof Error ? err.message : String(err),
+                fallbackLabel: fallbackTier,
+              });
+              console.warn(
+                `[PipelineOrchestrator] Remote inpaint failed; retrying the stage locally with ${fallbackTier}.`,
+                err,
+              );
+              effectiveInpaintTier = fallbackTier;
+              return await this.services.inpaintManager.eraseText(
+                sourceImage,
+                inpaintPolygons,
+                fallbackTier,
+                ocrResult.maskRawCanvas,
+                makeLifecycle('inpaint', fallbackTier),
+                stageRemoteContext,
+              );
+            }
+
+            // Local inpaint failures keep the legacy degradation: the untouched page is delivered.
             console.warn(`[PipelineOrchestrator] Inpainting failed (likely WebGPU shape mismatch). Falling back to base image. Error:`, err);
             return sourceImage;
           });
@@ -892,8 +997,8 @@ export class PipelineOrchestrator {
       await completeJobUnlessFailed(jobId, {
         completedAt: Date.now(),
         durationMs,
-        ocrEngineId: ocrTier,
-        inpaintTier,
+        ocrEngineId: activeOcrTier,
+        inpaintTier: effectiveInpaintTier,
         colorTier,
         translationEngineId: popupState?.activeEngineId || 'gg-translate',
         bubbleMode,
@@ -939,6 +1044,7 @@ export class PipelineOrchestrator {
       if (sourceBitmap && typeof sourceBitmap.close === 'function') {
         sourceBitmap.close();
       }
+      await remoteSession?.dispose();
       finishInitializationLifecycle();
     }
   }

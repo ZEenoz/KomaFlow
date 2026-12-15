@@ -1,3 +1,4 @@
+import { AlertTriangle } from 'lucide-react';
 import type { PopupState } from '../../shared/types';
 import AutoTranslateControl from './AutoTranslateControl';
 import { isWebLlmModel, isLlmGpuAvailable } from '../../shared/utils/hardwareUtils';
@@ -8,6 +9,12 @@ interface EngineDropdownProps {
   updateState: (updates: Partial<PopupState>) => void;
 }
 
+/**
+ * Renders the Home translation controls plus a reactive GPU warning when a local WebLLM needs WebGPU.
+ *
+ * @param props - Live popup state and state updater.
+ * @returns The top Home control section.
+ */
 export default function EngineDropdown({ state, updateState }: EngineDropdownProps) {
   const isSelectedWebLlm = isWebLlmModel(state.activeEngineId);
   const isGpuReady = isLlmGpuAvailable(state);
@@ -15,34 +22,38 @@ export default function EngineDropdown({ state, updateState }: EngineDropdownPro
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Reactive Warning Banner when active translation model requires GPU but GPU is disabled */}
       {showGpuWarning && (
-        <div className="p-2.5 bg-amber-500/10 border border-amber-500/30 rounded-md flex flex-col gap-2 text-xs text-amber-600 dark:text-amber-400 animate-in fade-in duration-200">
-          <div className="flex items-center gap-1.5 font-semibold">
-            <span>⚠️</span>
-            <span>GPU Acceleration is off for active model</span>
+        <div
+          role="alert"
+          className="flex flex-col gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-600 dark:text-amber-400"
+        >
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle size={15} strokeWidth={1.5} className="shrink-0" />
+            <span>GPU acceleration is off for active model</span>
           </div>
-          <p className="text-[11px] leading-tight text-[var(--color-ink)] opacity-80">
-            The selected model ({state.activeEngineId}) needs GPU acceleration to run.
+          <p className="text-[11px] leading-relaxed text-[var(--color-ink)] opacity-85">
+            The selected model ({state.activeEngineId}) requires WebGPU to run.
           </p>
           <div className="flex items-center gap-2 pt-0.5">
             <button
+              type="button"
               onClick={() => {
                 updateState({
                   webgpuMaster: true,
                   webgpuOverrides: {
                     ...state.webgpuOverrides,
-                    llm: true
-                  }
+                    llm: true,
+                  },
                 });
               }}
-              className="px-2 py-1 bg-amber-500 hover:bg-amber-600 text-white rounded font-medium text-[11px] transition-colors cursor-pointer"
+              className="h-7 rounded-lg bg-amber-500 px-2.5 text-[11px] font-medium text-white transition-colors hover:bg-amber-600 cursor-pointer"
             >
               Enable GPU
             </button>
             <button
+              type="button"
               onClick={() => updateState({ activeEngineId: 'gg-translate' })}
-              className="px-2 py-1 bg-[var(--color-vellum)] hover:bg-[var(--color-paper)] border border-[var(--color-dust)] text-[var(--color-ink)] rounded font-medium text-[11px] transition-colors cursor-pointer"
+              className="h-7 rounded-lg border border-[var(--color-dust)]/45 bg-[var(--color-paper)] px-2.5 text-[11px] font-medium text-[var(--color-ink)] transition-colors hover:border-[var(--color-editorial)] cursor-pointer"
             >
               Use Google Translate
             </button>
@@ -50,8 +61,6 @@ export default function EngineDropdown({ state, updateState }: EngineDropdownPro
         </div>
       )}
 
-      {/* Auto-Translate & Manual Mode Controls. Source/Target live on the Batch Translate tab:
-          the language pair belongs to the page work it drives, not to the engine picker. */}
       <AutoTranslateControl state={state} updateState={updateState} />
     </div>
   );

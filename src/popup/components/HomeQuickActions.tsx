@@ -17,7 +17,7 @@ interface PageOriginalStateResponse {
 }
 
 /**
- * Renders the primary Home actions plus the page-original toggle when translations exist.
+ * Renders the primary Home quick actions plus the page-original toggle when translations exist.
  *
  * @param props - Batch navigation callback.
  * @returns The quick-action controls.
@@ -82,18 +82,18 @@ export default function HomeQuickActions({ onOpenBatch }: HomeQuickActionsProps)
           type="button"
           onClick={onOpenBatch}
           title="Scan this chapter and queue page translations"
-          className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-md border border-[var(--color-dust)] border-opacity-30 bg-[var(--color-vellum)] px-2 py-1.5 text-xs font-semibold text-[var(--color-ink)] transition-colors hover:border-[var(--color-editorial)] hover:text-[var(--color-editorial)] cursor-pointer"
+          className="inline-flex h-9 items-center justify-center gap-2 rounded-lg border border-[var(--color-dust)]/35 bg-[var(--color-vellum)] px-3 text-xs font-medium text-[var(--color-ink)] transition-colors hover:border-[var(--color-editorial)]/60 hover:text-[var(--color-editorial)] cursor-pointer"
         >
-          <ScanLine size={15} className="shrink-0" />
+          <ScanLine size={15} strokeWidth={1.5} className="shrink-0" />
           Scan Chapter
         </button>
         <button
           type="button"
           onClick={() => void handleCropArea()}
           title="Drag a rectangle across any manga panel, canvas, or video to translate it"
-          className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-md border border-[var(--color-dust)] border-opacity-30 bg-[var(--color-vellum)] px-2 py-1.5 text-xs font-semibold text-[var(--color-ink)] transition-colors hover:border-[var(--color-editorial)] hover:text-[var(--color-editorial)] cursor-pointer"
+          className="inline-flex h-9 items-center justify-center gap-2 rounded-lg border border-[var(--color-dust)]/35 bg-[var(--color-vellum)] px-3 text-xs font-medium text-[var(--color-ink)] transition-colors hover:border-[var(--color-editorial)]/60 hover:text-[var(--color-editorial)] cursor-pointer"
         >
-          <Crop size={15} className="shrink-0" />
+          <Crop size={15} strokeWidth={1.5} className="shrink-0" />
           Crop Area
         </button>
       </div>
@@ -105,9 +105,13 @@ export default function HomeQuickActions({ onOpenBatch }: HomeQuickActionsProps)
           disabled={toggling}
           aria-pressed={showOriginal}
           title={showOriginal ? 'Show the translated artwork' : 'Show the original artwork'}
-          className="inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-md border border-[var(--color-dust)] border-opacity-30 bg-[var(--color-paper)] px-2 py-1 text-[11px] font-semibold text-[var(--color-muted)] transition-colors hover:border-[var(--color-editorial)] hover:text-[var(--color-editorial)] disabled:opacity-50 cursor-pointer"
+          className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--color-dust)]/30 bg-[var(--color-paper)] px-2 text-xs font-medium text-[var(--color-muted)] transition-colors hover:border-[var(--color-editorial)]/60 hover:text-[var(--color-editorial)] disabled:opacity-50 cursor-pointer"
         >
-          {showOriginal ? <EyeOff size={13} className="shrink-0" /> : <Eye size={13} className="shrink-0" />}
+          {showOriginal ? (
+            <EyeOff size={14} strokeWidth={1.5} className="shrink-0" />
+          ) : (
+            <Eye size={14} strokeWidth={1.5} className="shrink-0" />
+          )}
           {showOriginal ? 'Show Translated' : 'Show Original'}
         </button>
       ) : null}
